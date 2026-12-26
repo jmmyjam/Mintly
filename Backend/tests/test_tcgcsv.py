@@ -339,6 +339,62 @@ class TestMatchingCandidates:
         assert tcgcsv.matching_candidates(cands, "Mew")[0]["productId"] == 7
 
 
+class TestAlternateCandidate:
+    """Alternate printings live in cross-set groups, not their set's own group.
+    Product names and prices are real TCGCSV rows from Dec 2026."""
+
+    ROWS = {
+        1938: [("Charmander - 18a/147", "18a/147", 10.49),
+               ("Sightseer - 189a/214", "189a/214", 9.41),
+               ("Tapu Lele GX - 60a/145", "60a/145", 7.59)],
+        1539: [("Welder - 189a/214 (Regional Championships)", "189a/214", 26.86),
+               ("Welder - 189a/214 (Regional Championships) [Staff]", "189a/214", 100.0),
+               ("Acerola - 112a/147 (League Challenge) [1st Place]", "112a/147", 28.03),
+               ("Acerola - 112a/147 (League Challenge) [3rd Place]", "112a/147", 7.19),
+               ("Acerola - 112a/147 (League Challenge) [4th Place]", "112a/147", 7.52),
+               ("Choice Band - 121a/145 (Oceania Championships)", "121a/145", 53.2),
+               ("Choice Band - 121a/145 (North America Championships)", "121a/145", 29.09),
+               ("Fiery Flint - 60a/70 (Pokemon League)", "060a/070", 0.45),
+               ("Beast Ring - 102/131 (Pokemon League)", "102/131", 5.0)],
+        1840: [("Machamp - 8/102", "008/102", 24.48),
+               ("Machamp - 8/102 (Base Set Shadowless)", "008/102", 99.75)],
+    }
+
+    @pytest.fixture(autouse=True)
+    def cross_set_groups(self, monkeypatch):
+        monkeypatch.setattr(tcgcsv, "_fetch_products", lambda gid: [
+            {"productId": i, "name": name,
+             "extendedData": [{"name": "Number", "value": number}]}
+            for i, (name, number, _) in enumerate(self.ROWS.get(gid, []))])
+        monkeypatch.setattr(tcgcsv, "_fetch_prices", lambda gid: [
+            {"productId": i, "subTypeName": "Reverse Holofoil", "marketPrice": price}
+            for i, (_, _, price) in enumerate(self.ROWS.get(gid, []))])
+
+    @pytest.mark.parametrize("card_id, number, name, price", [
+        ("sm3-18a", "18a", "Charmander", 10.49),
+        ("sm2-60a", "60a", "Tapu Lele-GX", 7.59),
+        ("sm75-60a", "60a", "Fiery Flint", 0.45),    # number also taken in the first group
+        ("sm10-189a", "189a", "Welder", 26.86),      # never the [Staff] stamp
+        ("sm3-112a", "112a", "Acerola", 7.19),       # only placement stamps: the cheapest
+        ("sm2-121a", "121a", "Choice Band", 29.09),  # two events: the cheapest
+        ("base1-8", "8", "Machamp", 24.48),
+    ])
+    def test_finds_the_product(self, card_id, number, name, price):
+        found = tcgcsv.alternate_candidate(card_id, number, name)
+        assert found["prices"]["reverseHolofoil"]["market"] == price
+
+    def test_regular_card_is_never_priced_from_its_stamped_copy(self):
+        assert tcgcsv.alternate_candidate("sm6-102", "102", "Beast Ring") is None
+
+    def test_different_card_with_the_same_number_is_rejected(self):
+        assert tcgcsv.alternate_candidate("sm3-18a", "18a", "Squirtle") is None
+        assert tcgcsv.alternate_candidate("sm3-18a", "18a", None) is None
+
+    def test_failed_fetch_returns_none(self, monkeypatch):
+        monkeypatch.setattr(tcgcsv, "_fetch_products", lambda gid: None)
+        assert tcgcsv.alternate_candidate("sm3-18a", "18a", "Charmander") is None
+
+
 class TestVarietyCandidates:
     """Stamp/mark products sharing a number fork into their own cards; finishes
     and different cards colliding on a number never do."""

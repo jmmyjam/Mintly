@@ -93,6 +93,19 @@ _GROUP_OVERRIDES: dict[str, int] = {
 # Still unmatched: "Pokémon Futsal Collection" — TCGplayer has no group for it
 # at all; those cards keep the eBay fallback.
 
+# pokemontcg.io files alternate printings ("112a") under the set they reprint;
+# TCGplayer files them in these cross-set groups instead, so the set's own group
+# never has them. Alternate Art Promos first, then League & Championship Cards.
+_ALTERNATE_GROUPS = (1938, 1539)
+_ALTERNATE_NUMBER_RE = re.compile(r"\d[ab]$")
+# Ordinary-numbered cards that also live outside their set's group. Listed one by
+# one because these groups mostly hold stamped copies of regular cards, which must
+# not price the regular card whenever its own product briefly has no price.
+_CARD_GROUP_OVERRIDES: dict[str, int] = {
+    "base1-8": 1840,    # Machamp was only sold in the starter deck ("Deck Exclusives")
+    "xyp-XY202": 1539,  # Pikachu, a Pokemon League promo
+}
+
 # TCGplayer group names carry a leading set code ("ME05: Pitch Black") or era
 # tag ("XY - Ancient Origins", "SM - Burning Shadows")
 _CODE_PREFIX_RE = re.compile(r"^[A-Za-z0-9]{1,10}(:\s*|\s+[-–—]\s+)")
@@ -321,6 +334,34 @@ def pick_product(candidates: list[dict] | None, card_name: str | None = None,
     """The prices block of pick_candidate's choice, or None."""
     chosen = pick_candidate(candidates, card_name, require_name)
     return chosen["prices"] if chosen else None
+
+
+def _lowest_price(candidate: dict) -> float:
+    return min(v.get("market", v.get("mid")) for v in candidate["prices"].values())
+
+
+def alternate_candidate(card_id: str, number: str | None,
+                        card_name: str | None) -> dict | None:
+    """The product for a card TCGplayer files outside its set's own group, or None.
+
+    Several versions can remain that the catalog doesn't tell apart (1st-4th place
+    stamps, two regional events). The cheapest wins, so an unknown version is never
+    valued as the rare one."""
+    norm = norm_number(number or "")
+    if card_id in _CARD_GROUP_OVERRIDES:
+        groups = (_CARD_GROUP_OVERRIDES[card_id],)
+    elif _ALTERNATE_NUMBER_RE.search(norm):
+        groups = _ALTERNATE_GROUPS
+    else:
+        return None
+    if not card_name:
+        return None
+    for group_id in groups:
+        named = matching_candidates(candidates_for_group(group_id).get(norm), card_name)
+        if named:
+            plain = [c for c in named if "[" not in c["name"]]
+            return min(plain or named, key=lambda c: (_lowest_price(c), c["name"]))
+    return None
 
 
 # ----- Card varieties --------------------------------------------------------

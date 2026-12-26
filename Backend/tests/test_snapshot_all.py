@@ -449,6 +449,21 @@ def test_tcgcsv_fill_misses_leave_cards_for_ebay(fake_tcgcsv):
     assert {c["id"] for c in remaining} == {"xx1-1", "me9-2"}
 
 
+def test_tcgcsv_fill_prices_alternate_printings_from_their_own_group(monkeypatch):
+    alternate = {"name": "Acerola - 112a/147 (League Challenge) [3rd Place]",
+                 "prices": {"reverseHolofoil": {"market": 7.19}}, "productId": 77}
+    monkeypatch.setattr(snapshot_all.tcgcsv, "group_id_for_set",
+                        lambda name, set_id=None: 24380)
+    monkeypatch.setattr(
+        snapshot_all.tcgcsv, "candidates_for_group",
+        lambda gid: {"112a": [alternate]} if gid == 1539 else {"1": [alternate]})
+    card = mega_card("sm3-112a", number="112a", name="Acerola")
+    result = snapshot_all.tcgcsv_fill(crawl_with(card))
+
+    assert result.prices == {"sm3-112a": 7.19}
+    assert card["tcgplayer"]["url"] == "https://www.tcgplayer.com/product/77"
+
+
 def test_tcgcsv_fill_survives_service_errors(monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("mirror exploded")

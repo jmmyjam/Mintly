@@ -470,6 +470,9 @@ def tcgcsv_fill(crawl: Crawl) -> TcgcsvFill:
             candidate = tcgcsv.pick_candidate(
                 candidates.get(tcgcsv.norm_number(card.get("number") or "")),
                 card.get("name"))
+            if candidate is None:
+                candidate = tcgcsv.alternate_candidate(
+                    card["id"], card.get("number"), card.get("name"))
             full = by_id.get(card["id"])
             if candidate is None or not candidate["prices"] or full is None:
                 continue
