@@ -2,7 +2,7 @@ export default function Terms() {
   return (
     <div className="page legal-page">
       <h1>Terms of Service</h1>
-      <p className="legal-updated">Last updated: August 13, 2026</p>
+      <p className="legal-updated">Last updated: December 25, 2026</p>
 
       <h2>1. The service</h2>
       <p>
@@ -45,7 +45,7 @@ export default function Terms() {
         same estimated figures and are sent on a best-effort basis: they may be
         delayed, missed, or based on an out-of-date estimate, and are never a
         recommendation to buy or sell. Links to product pages or search results on
-        TCGplayer and eBay may be affiliate links; Mintly may earn a commission
+        eBay may be affiliate links; Mintly may earn a commission
         on qualifying purchases made through them, at no additional cost to
         you. This never affects which prices or estimates are shown.
       </p>

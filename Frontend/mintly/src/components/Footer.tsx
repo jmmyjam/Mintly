@@ -40,7 +40,7 @@ export default function Footer() {
           their respective owners. Card data is provided by the Pokémon TCG API,
           with some estimates drawn from recent eBay sold listings; all prices
           are informational estimates only and do not constitute financial
-          advice. Some links to TCGplayer and eBay may be affiliate links,
+          advice. Some links to eBay may be affiliate links,
           meaning Mintly may earn a small commission on qualifying purchases at
           no additional cost to you.
         </p>

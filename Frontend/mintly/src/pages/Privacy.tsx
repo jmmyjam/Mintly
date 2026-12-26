@@ -2,7 +2,7 @@ export default function Privacy() {
   return (
     <div className="page legal-page">
       <h1>Privacy Policy</h1>
-      <p className="legal-updated">Last updated: November 11, 2026</p>
+      <p className="legal-updated">Last updated: December 25, 2026</p>
 
       <h2>1. What we collect</h2>
       <p>
@@ -102,7 +102,7 @@ export default function Privacy() {
         between your browser and our server to route traffic securely and
         protect against attacks; to do this it processes connection metadata
         such as your IP address, subject to its own privacy policy. Some
-        outbound links to TCGplayer and eBay are affiliate links: following one
+        outbound links to eBay are affiliate links: following one
         tells the retailer or its affiliate network that the visit came from
         Mintly, so Mintly can earn a commission on qualifying purchases. These
         links contain only the card being looked up, never your account

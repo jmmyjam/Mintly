@@ -80,6 +80,28 @@ def test_forwarded_header_ignored_unless_trusted(monkeypatch):
     assert rl.client_ip(spoofed) == "10.0.0.1"
 
 
+def test_cloudflare_header_ignored_unless_trusted():
+    spoofed = make_request(ip="9.9.9.9", headers={"CF-Connecting-IP": "10.0.0.1"})
+    assert rl.client_ip(spoofed) == "9.9.9.9"
+
+
+def test_visitors_behind_tunnel_get_separate_budgets(monkeypatch):
+    monkeypatch.setattr(rl, "_TRUST_FORWARDED", True)
+    dep = rl.rate_limit("t-tunnel", times=1, seconds=60)
+
+    def via_tunnel(visitor: str) -> Request:
+        # Caddy reports the cloudflared container as the forwarded hop for everyone
+        return make_request(
+            ip="172.18.0.4",
+            headers={"X-Forwarded-For": "172.18.0.5", "CF-Connecting-IP": visitor},
+        )
+
+    dep(via_tunnel("203.0.113.1"))
+    dep(via_tunnel("203.0.113.2"))
+    with pytest.raises(HTTPException):
+        dep(via_tunnel("203.0.113.1"))
+
+
 def test_reset_clears_counters():
     dep = rl.rate_limit("t-reset", times=1, seconds=60)
     dep(make_request())

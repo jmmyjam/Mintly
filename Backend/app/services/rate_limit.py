@@ -12,9 +12,15 @@ would multiply every budget by the worker count (same caveat as _price_cache).
 
 The client key is request.client.host. Behind a reverse proxy that would be
 the proxy's address for everyone, so set RATE_LIMIT_TRUST_FORWARDED=1 there to
-key on the first X-Forwarded-For hop instead — but never enable it without a
-proxy, since the header is client-controlled (a spoofed one would let a single
+key on the forwarded client address instead — but never enable it without a
+proxy, since the headers are client-controlled (a spoofed one would let a single
 abuser rotate through unlimited fake identities).
+
+CF-Connecting-IP wins over X-Forwarded-For because Caddy discards the incoming
+X-Forwarded-For and writes its own peer, which for all public traffic is the
+cloudflared container: keyed on that, every visitor shares one budget.
+Cloudflare sets CF-Connecting-IP itself, so public clients can't forge it.
+X-Forwarded-For still covers LAN/Tailscale requests that skip Cloudflare.
 """
 
 import os
@@ -40,6 +46,9 @@ _calls_until_sweep = _SWEEP_EVERY
 
 def client_ip(request: Request) -> str:
     if _TRUST_FORWARDED:
+        cloudflare = request.headers.get("cf-connecting-ip", "").strip()
+        if cloudflare:
+            return cloudflare
         forwarded = request.headers.get("x-forwarded-for")
         if forwarded:
             return forwarded.split(",")[0].strip()

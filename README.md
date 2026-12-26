@@ -36,7 +36,7 @@
 - **Hardened public API** — per-IP sliding-window rate limits sized for humans, an uptime `/health` probe, and anti-enumeration password-reset responses
 - **Admin dashboard** — a config-gated ops view (accounts listed in `ADMIN_EMAILS`) showing user and signup counts, a 30-day signup chart, and portfolio totals
 - **SEO-ready** — JSON-LD structured data, robots.txt, and a catalog-driven sitemap covering every card page
-- **Self-funding, ad-free** — optional "Buy on TCGplayer" / "Search on eBay" affiliate links on each card and a "Buy me a coffee" link, all config-gated (no ads, no subscriptions, no tracking)
+- **Self-funding, ad-free** — optional "Search on eBay" affiliate links on each card (the "Buy on TCGplayer" links are plain) and a "Buy me a coffee" link, all config-gated (no ads, no subscriptions, no tracking)
 - **Full-resolution price history** — every daily snapshot is kept in Postgres forever, so a 5-year chart shows 5 years of daily points rather than monthly averages; complete old months are additionally exported to gzipped CSV as a redundant backup
 
 ## Screenshots
@@ -282,4 +282,4 @@ Social sign-in (`GET /auth/oauth/{provider}/start` → provider → `GET /auth/o
 
 ## Disclaimer
 
-Mintly is an unofficial fan project, not affiliated with, endorsed, or sponsored by Nintendo, The Pokémon Company, TCGplayer, or eBay. Pokémon and all card images are trademarks of their respective owners. Prices shown are third-party market figures and estimates, provided for informational purposes only — not offers to buy or sell. Some links to TCGplayer and eBay may be affiliate links, meaning Mintly may earn a small commission on qualifying purchases at no additional cost to you.
+Mintly is an unofficial fan project, not affiliated with, endorsed, or sponsored by Nintendo, The Pokémon Company, TCGplayer, or eBay. Pokémon and all card images are trademarks of their respective owners. Prices shown are third-party market figures and estimates, provided for informational purposes only — not offers to buy or sell. Some links to eBay may be affiliate links, meaning Mintly may earn a small commission on qualifying purchases at no additional cost to you.

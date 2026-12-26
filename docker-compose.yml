@@ -19,7 +19,8 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
-      # Caddy always fronts the api and sets X-Forwarded-For
+      # Caddy always fronts the api; the client IP comes from Cloudflare's
+      # CF-Connecting-IP, or Caddy's X-Forwarded-For for LAN/Tailscale
       RATE_LIMIT_TRUST_FORWARDED: "1"
     volumes:
       # cold-storage price history: compaction deletes DB rows only after the
