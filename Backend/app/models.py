@@ -252,6 +252,26 @@ class CardPriceSnapshot(Base):
     __table_args__ = (Index("ix_card_price_snapshot_card_date", "card_id", "snapshot_date"),)
 
 
+class GradedManualValue(Base):
+    # What an owner says one of their slabs is worth, per copy. Keyed on the
+    # holding rather than stored on each lot, so it covers every copy they own in
+    # any portfolio and any they add later. Kept apart from
+    # graded_price_snapshot because that series is shared across users: one
+    # person's opinion must never price someone else's card. No FK cascade, so
+    # account deletion clears these explicitly.
+    #
+    # A dated log, at most one row per holding per UTC day: the newest row is the
+    # current value, and older ones keep the value-over-time chart from rewriting
+    # the past on every update. A NULL value records that it was removed.
+    __tablename__ = "graded_manual_value"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    card_id = Column(String, nullable=False)
+    grader = Column(String, nullable=False)
+    grade = Column(String, nullable=False)
+    value = Column(Float, nullable=True)
+    set_at = Column(DateTime, default=utcnow, nullable=False)
+
 class GradedPriceSnapshot(Base):
     # Daily market price for a SLAB — one row per (card, grader, grade) per UTC
     # day. Deliberately its own table rather than a `grade` column on

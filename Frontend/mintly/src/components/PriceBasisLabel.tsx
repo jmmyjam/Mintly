@@ -1,4 +1,4 @@
-import type { PriceBasis } from '../portfolio'
+import { formatLotDate, type PriceBasis } from '../portfolio'
 import styles from './PriceBasisLabel.module.css'
 
 // Says where a holding's figure came from, so a scraped slab median is never
@@ -24,6 +24,15 @@ export default function PriceBasisLabel({ basis, detail = false }: PriceBasisLab
         {detail
           ? 'At cost. No recent graded sales to price this from.'
           : 'at cost'}
+      </span>
+    )
+  }
+
+  if (basis.kind === 'manual') {
+    return (
+      <span className={styles.est}>
+        your value
+        {detail && basis.setAt && `, set ${formatLotDate(basis.setAt)}`}
       </span>
     )
   }

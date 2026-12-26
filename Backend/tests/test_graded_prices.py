@@ -406,3 +406,176 @@ class TestPortfolioUsesGradedPrice:
         [row] = client.get("/portfolio", headers=auth_headers).json()
         assert row["current_price"] == 900.0
         assert row["price_change"] is None
+
+
+class TestManualValue:
+    """The owner's own figure for a slab, until graded comps can be sourced."""
+
+    SLAB = {"card_id": "base1-4", "grading": "PSA", "grade": "10"}
+
+    @pytest.fixture(autouse=True)
+    def held(self, client, auth_headers, upstream):
+        upstream.add(make_card("base1-4", price=50.0))
+        self.lot_id = seed_lot(client, auth_headers, grading="PSA", grade="10").json()["id"]
+
+    def put(self, client, headers, value, **over):
+        return client.put("/portfolio/graded-value", headers=headers,
+                          json={**self.SLAB, "value": value, **over})
+
+    def rows(self, client, headers):
+        return client.get("/portfolio", headers=headers).json()
+
+    def test_values_the_slab(self, client, auth_headers):
+        assert self.put(client, auth_headers, 900).status_code == 200
+        [row] = self.rows(client, auth_headers)
+        assert row["current_price"] == 900
+        assert row["gain_loss"] == 400
+        assert row["price_source"] == "manual"
+        assert row["price_set_at"] and row["price_sample"] is None
+
+    def test_update_replaces_rather_than_duplicates(self, client, auth_headers):
+        self.put(client, auth_headers, 900)
+        self.put(client, auth_headers, 950)
+        assert self.rows(client, auth_headers)[0]["current_price"] == 950
+
+    def test_covers_copies_added_later_but_not_other_grades(self, client, auth_headers):
+        self.put(client, auth_headers, 900)
+        seed_lot(client, auth_headers, grading="PSA", grade="10")
+        seed_lot(client, auth_headers, grading="PSA", grade="9")
+        seed_lot(client, auth_headers, grading="Raw", grade="Near Mint")
+        prices = [(r["grading"], r["grade"], r["current_price"])
+                  for r in self.rows(client, auth_headers)]
+        assert sorted(prices[:2]) == [("PSA", "10", 900), ("PSA", "10", 900)]
+        assert prices[2:] == [("PSA", "9", None), ("Raw", "Near Mint", 50)]
+
+    def test_beats_an_automatic_price_until_cleared(self, client, auth_headers):
+        seed_graded(*CHARIZARD, 700.0)
+        self.put(client, auth_headers, 900)
+        assert self.rows(client, auth_headers)[0]["price_source"] == "manual"
+        assert self.put(client, auth_headers, None).status_code == 200
+        [row] = self.rows(client, auth_headers)
+        assert (row["current_price"], row["price_source"]) == (700.0, "ebay_graded")
+
+    def test_is_private_to_its_owner(self, client, auth_headers, second_auth_headers):
+        self.put(client, auth_headers, 900)
+        assert self.put(client, second_auth_headers, 1).status_code == 404  # doesn't hold it
+        seed_lot(client, second_auth_headers, grading="PSA", grade="10")
+        assert self.rows(client, second_auth_headers)[0]["current_price"] is None
+
+    @pytest.mark.parametrize("value", [0, -5])
+    def test_rejects_non_positive_values(self, client, auth_headers, value):
+        assert self.put(client, auth_headers, value).status_code == 422
+
+    def test_rejects_raw_cards(self, client, auth_headers):
+        res = self.put(client, auth_headers, 60, grading="Raw", grade="Near Mint")
+        assert res.status_code == 400
+
+    def test_requires_login(self, client):
+        assert self.put(client, {}, 900).status_code == 401
+
+    def test_forgotten_once_the_last_copy_is_removed(self, client, auth_headers):
+        self.put(client, auth_headers, 900)
+        client.delete(f"/portfolio/{self.lot_id}", headers=auth_headers)
+        seed_lot(client, auth_headers, grading="PSA", grade="10")
+        assert self.rows(client, auth_headers)[0]["current_price"] is None
+
+    def test_forgotten_when_the_last_copy_is_regraded(self, client, auth_headers):
+        self.put(client, auth_headers, 900)
+        url = f"/portfolio/{self.lot_id}"
+        client.patch(url, headers=auth_headers, json={"grading": "PSA", "grade": "9"})
+        client.patch(url, headers=auth_headers, json={"grading": "PSA", "grade": "10"})
+        assert self.rows(client, auth_headers)[0]["current_price"] is None
+
+    def test_deleted_with_the_account(self, client, auth_headers):
+        from app.models import GradedManualValue
+        self.put(client, auth_headers, 900)
+        assert client.delete("/auth/me", headers=auth_headers).status_code == 200
+        db = TestingSessionLocal()
+        assert db.query(GradedManualValue).count() == 0
+        db.close()
+
+
+class TestValueOverTime:
+    """GET /portfolio/history values a slab the way GET /portfolio does."""
+
+    @pytest.fixture(autouse=True)
+    def held(self, client, auth_headers, upstream):
+        # Two slabs that cost $500 each; the ungraded card is worth $50
+        upstream.add(make_card("base1-4", price=50.0))
+        seed_lot(client, auth_headers, grading="PSA", grade="10", quantity=2)
+        self.seed_raw(40, 20, 10, 5, 0)
+
+    def seed_raw(self, *days_ago):
+        from app.models import CardPriceSnapshot
+        db = TestingSessionLocal()
+        for ago in days_ago:
+            db.add(CardPriceSnapshot(card_id="base1-4", price=50.0,
+                                     snapshot_date=utcnow() - timedelta(days=ago)))
+        db.commit()
+        db.close()
+
+    def seed_own(self, value, days_ago):
+        from app.models import GradedManualValue, User
+        db = TestingSessionLocal()
+        db.add(GradedManualValue(user_id=db.query(User).first().id, card_id="base1-4",
+                                 grader="PSA", grade="10", value=value,
+                                 set_at=utcnow() - timedelta(days=days_ago)))
+        db.commit()
+        db.close()
+
+    def put(self, client, headers, value):
+        res = client.put("/portfolio/graded-value", headers=headers, json={
+            "card_id": "base1-4", "grading": "PSA", "grade": "10", "value": value})
+        assert res.status_code == 200
+
+    def totals(self, client, headers):
+        return [p["total_value"] for p in
+                client.get("/portfolio/history", headers=headers).json()]
+
+    def test_unpriced_slab_counts_at_cost_not_the_raw_price(self, client, auth_headers):
+        assert self.totals(client, auth_headers) == [1000] * 5
+
+    def test_own_value_applies_from_the_day_it_was_set(self, client, auth_headers):
+        self.seed_own(900, days_ago=10)
+        assert self.totals(client, auth_headers) == [1000, 1000, 1800, 1800, 1800]
+
+    def test_updating_keeps_the_earlier_value_in_the_past(self, client, auth_headers):
+        self.seed_own(900, days_ago=10)
+        self.put(client, auth_headers, 950)
+        assert self.totals(client, auth_headers) == [1000, 1000, 1800, 1800, 1900]
+
+    def test_removing_ends_the_value_today_only(self, client, auth_headers):
+        self.seed_own(900, days_ago=10)
+        self.put(client, auth_headers, None)
+        assert self.totals(client, auth_headers) == [1000, 1000, 1800, 1800, 1000]
+        [row] = client.get("/portfolio", headers=auth_headers).json()
+        assert row["current_price"] is None
+
+    def test_same_day_changes_leave_one_row_or_none(self, client, auth_headers):
+        from app.models import GradedManualValue
+        def count():
+            db = TestingSessionLocal()
+            n = db.query(GradedManualValue).count()
+            db.close()
+            return n
+        self.put(client, auth_headers, 900)
+        self.put(client, auth_headers, 950)
+        assert count() == 1
+        self.put(client, auth_headers, None)
+        assert count() == 0
+
+    def test_slab_price_is_used_until_it_goes_stale(self, client, auth_headers):
+        seed_graded(*CHARIZARD, 700.0, days_ago=40)
+        # 40 days ago is the sale itself, 20 later is recent, then past the limit
+        assert self.totals(client, auth_headers) == [1400, 1400, 1400, 1000, 1000]
+
+    def test_raw_and_graded_copies_are_valued_separately(self, client, auth_headers):
+        seed_lot(client, auth_headers, grading="Raw", grade="Near Mint")
+        assert self.totals(client, auth_headers) == [1050] * 5
+
+    def test_last_point_matches_the_headline_total(self, client, auth_headers):
+        seed_lot(client, auth_headers, grading="Raw", grade="Near Mint")
+        self.put(client, auth_headers, 900)
+        rows = client.get("/portfolio", headers=auth_headers).json()
+        headline = sum((r["current_price"] or r["purchase_price"]) * r["quantity"] for r in rows)
+        assert self.totals(client, auth_headers)[-1] == headline == 1850

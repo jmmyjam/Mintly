@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import Holding from './Holding'
 import {
-  getPortfolio, getCard, removeCard, updateCard, getCardHistory, getToken,
+  getPortfolio, getCard, removeCard, updateCard, setGradedValue, getCardHistory, getToken,
   type PortfolioCard, type Card, type CardHistory,
 } from '../api'
 import { usePortfolios } from '../portfolios'
@@ -22,6 +22,7 @@ vi.mock('../api', async (importActual) => {
     getCard: vi.fn(),
     removeCard: vi.fn(),
     updateCard: vi.fn(),
+    setGradedValue: vi.fn(),
     getCardHistory: vi.fn(),
     getToken: vi.fn(),
   }
@@ -40,6 +41,7 @@ const mockGetPortfolio = vi.mocked(getPortfolio)
 const mockGetCard = vi.mocked(getCard)
 const mockRemoveCard = vi.mocked(removeCard)
 const mockUpdateCard = vi.mocked(updateCard)
+const mockSetGradedValue = vi.mocked(setGradedValue)
 const mockGetHistory = vi.mocked(getCardHistory)
 const mockToken = vi.mocked(getToken)
 const mockUsePortfolios = vi.mocked(usePortfolios)
@@ -67,6 +69,7 @@ function lot(over: Partial<PortfolioCard> & { id: number; card_id: string; card_
     // carries non-null values (see PortfolioCard in api.ts).
     price_source: null,
     price_sample: null,
+    price_set_at: null,
     grading: null,
     grade: null,
     ...over,
@@ -346,5 +349,82 @@ describe('Holding page — card not owned', () => {
 
     expect(await screen.findByText(/You don't own this card yet/i)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /View card & market data/i })).toHaveAttribute('href', '/card/base1-99')
+  })
+})
+
+describe('Holding page: setting a graded value', () => {
+  const SLAB = { id: 9, card_id: 'base1-4', card_name: 'Charizard', purchase_price: 500, grading: 'PSA', grade: '10' }
+  const atCost = lot({ ...SLAB, current_price: null, gain_loss: null, gain_loss_pct: null })
+  const valued = lot({
+    ...SLAB, current_price: 900, gain_loss: 400, gain_loss_pct: 80,
+    price_source: 'manual', price_set_at: '2026-12-26T00:00:00',
+  })
+  const HOLDING = { card_id: 'base1-4', grading: 'PSA', grade: '10' }
+  const ROUTE = '/portfolio/base1-4?g=PSA%7C10'
+
+  beforeEach(() => {
+    mockSetGradedValue.mockReset()
+    mockSetGradedValue.mockResolvedValue(undefined)
+  })
+
+  it('saves a value and shows it as the owner\'s own, dated', async () => {
+    const user = userEvent.setup()
+    mockGetPortfolio.mockReset()
+    mockGetPortfolio.mockResolvedValueOnce([atCost]).mockResolvedValue([valued])
+    const { container } = renderHolding(ROUTE)
+
+    await user.click(await screen.findByRole('button', { name: 'Set current value' }))
+    expect(await axe(container)).toHaveNoViolations()
+    await user.type(screen.getByLabelText('Current value per copy ($)'), '900')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(mockSetGradedValue).toHaveBeenCalledWith(HOLDING, 900)
+    expect(await screen.findByText('Set Dec 26, 2026')).toBeInTheDocument()
+    expect(screen.getByText('Your value each')).toBeInTheDocument()
+    expect(screen.getAllByText('+$400.00').length).toBeGreaterThan(0)
+  })
+
+  it('removes a saved value', async () => {
+    const user = userEvent.setup()
+    mockGetPortfolio.mockReset()
+    mockGetPortfolio.mockResolvedValueOnce([valued]).mockResolvedValue([atCost])
+    renderHolding(ROUTE)
+
+    await user.click(await screen.findByRole('button', { name: 'Update value' }))
+    await user.click(screen.getByRole('button', { name: 'Remove value' }))
+
+    expect(mockSetGradedValue).toHaveBeenCalledWith(HOLDING, null)
+    expect(await screen.findByText('Valued at cost')).toBeInTheDocument()
+  })
+
+  it('refuses an empty or zero value without a request', async () => {
+    const user = userEvent.setup()
+    mockGetPortfolio.mockResolvedValue([atCost])
+    renderHolding(ROUTE)
+
+    await user.click(await screen.findByRole('button', { name: 'Set current value' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(screen.getByText('Enter a value above $0.')).toBeInTheDocument()
+    await user.type(screen.getByLabelText('Current value per copy ($)'), '0')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(mockSetGradedValue).not.toHaveBeenCalled()
+  })
+
+  it('keeps the form open with an error when saving fails', async () => {
+    const user = userEvent.setup()
+    mockGetPortfolio.mockResolvedValue([atCost])
+    mockSetGradedValue.mockRejectedValue(new Error('nope'))
+    renderHolding(ROUTE)
+
+    await user.click(await screen.findByRole('button', { name: 'Set current value' }))
+    await user.type(screen.getByLabelText('Current value per copy ($)'), '900')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText("We couldn't save that value. Please try again.")).toBeInTheDocument()
+  })
+
+  it('is not offered for a raw card', async () => {
+    renderHolding()
+    await screen.findByText('TCGplayer market')
+    expect(screen.queryByRole('button', { name: 'Set current value' })).not.toBeInTheDocument()
   })
 })

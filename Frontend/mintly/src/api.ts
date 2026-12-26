@@ -136,13 +136,14 @@ export interface PortfolioCard {
   // a condition ("Near Mint"…) in grade, the graders a slab grade ("10", "9.5").
   grading: string | null
   grade: string | null
-  // Where current_price came from, set only for a GRADED lot priced from the
-  // slab series: "ebay_graded" + the number of sold comps behind that median.
-  // A graded lot with no recent comps comes back current_price=null and is
+  // Where current_price came from, set only for a GRADED lot: "ebay_graded" +
+  // the number of sold comps behind that median, or "manual" + when the owner
+  // entered it. A graded lot with neither comes back current_price=null and is
   // valued at cost. A raw lot leaves both null — its price is the normal
   // TCGplayer pipeline, already labelled everywhere as such.
   price_source: string | null
   price_sample: number | null
+  price_set_at: string | null
 }
 
 // The condition a lot carries, threaded through the add/edit calls (roadmap #7).
@@ -746,6 +747,18 @@ export async function updateCard(id: number, updates: { purchase_price?: number;
     const data = await res.json()
     throw new Error(data.detail || 'Failed to update card')
   }
+}
+
+// What the owner says one graded holding is worth per copy; null clears it.
+export async function setGradedValue(
+  holding: { card_id: string; grading: string; grade: string }, value: number | null,
+): Promise<void> {
+  const res = await authedFetch('/portfolio/graded-value', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...holding, value }),
+  })
+  if (!res.ok) throw new Error('Failed to save value')
 }
 
 export async function removeCard(id: number): Promise<void> {

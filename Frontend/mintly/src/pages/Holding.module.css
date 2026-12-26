@@ -283,6 +283,9 @@
 
 .add-row :global(.add-form) { max-width: 420px; }
 
+.value-btn { margin-top: 6px; font-size: 12.5px; text-decoration: underline; }
+.value-note { margin: 0; font-size: 13px; color: var(--text); }
+
 /* ---- Purchases table --------------------------------------------------------- */
 .purchases {
   background: var(--bg-card);

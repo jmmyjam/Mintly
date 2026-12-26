@@ -23,20 +23,24 @@ export interface CardGroup {
   // price from the same source — the group carries the first lot's.
   price_source: string | null
   price_sample: number | null
+  price_set_at: string | null
   lots: PortfolioCard[]
 }
 
 // How a holding's `current_price` was arrived at, for labelling it honestly.
 // "ebay" is a scraped median over `sales` recent sold comps, not a market quote;
+// "manual" is the owner's own figure, with the date they entered it.
 // "cost" means nothing could price it, so the value shown IS what was paid.
 export type PriceBasis =
   | { kind: 'market' }
   | { kind: 'ebay'; sales: number }
+  | { kind: 'manual'; setAt: string | null }
   | { kind: 'cost' }
 
-export function priceBasis(g: Pick<CardGroup, 'current_price' | 'price_source' | 'price_sample'>): PriceBasis {
+export function priceBasis(g: Pick<CardGroup, 'current_price' | 'price_source' | 'price_sample' | 'price_set_at'>): PriceBasis {
   if (g.current_price == null) return { kind: 'cost' }
   if (g.price_source === 'ebay_graded') return { kind: 'ebay', sales: g.price_sample ?? 0 }
+  if (g.price_source === 'manual') return { kind: 'manual', setAt: g.price_set_at }
   return { kind: 'market' }
 }
 
@@ -90,6 +94,7 @@ export function groupByCard(cards: PortfolioCard[]): CardGroup[] {
         image_url: c.image_url,
         price_source: c.price_source ?? null,
         price_sample: c.price_sample ?? null,
+        price_set_at: c.price_set_at ?? null,
         lots: [c],
       })
     }

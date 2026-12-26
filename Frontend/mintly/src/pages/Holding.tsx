@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
-  getPortfolio, getCard, getCardPrice, removeCard, updateCard, getToken,
+  getPortfolio, getCard, getCardPrice, removeCard, updateCard, setGradedValue, getToken,
   CONNECTION_ERROR, SessionExpiredError, type Card, type PortfolioCard, type LotCondition,
 } from '../api'
 import SlabbedCardImage from '../components/SlabbedCardImage'
 import DayChange from '../components/DayChange'
 import GainLoss from '../components/GainLoss'
+import GradedValueForm from '../components/GradedValueForm'
 import GradingPicker from '../components/GradingPicker'
 import PageMessage from '../components/PageMessage'
 import PriceHistoryChart, { type PurchaseMarker } from '../components/PriceHistoryChart'
@@ -75,6 +76,9 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
   const [addQty, setAddQty] = useState('1')
   const [addCondition, setAddCondition] = useState<LotCondition>({ grading: DEFAULT_GRADING, grade: DEFAULT_GRADE })
   const [editCondition, setEditCondition] = useState<LotCondition>({ grading: DEFAULT_GRADING, grade: DEFAULT_GRADE })
+  const [valuing, setValuing] = useState(false)
+  const [valueBusy, setValueBusy] = useState(false)
+  const [valueError, setValueError] = useState('')
   const { add, busy: addBusy, status: addStatus } = useAddCard()
   // activeId comes from the outer component (already resolved + hydrated there)
   // so this position, its purchases, and the prev/next pager reflect the active
@@ -117,7 +121,7 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
   }, [order, cardId, g, navigate])
 
   function refetchLots() {
-    getPortfolio(activeId)
+    return getPortfolio(activeId)
       .then(all => {
         setLots(all.filter(c => c.card_id === cardId && conditionKey(c.grading, c.grade) === g))
         setOrder(orderedHoldings(all))
@@ -140,6 +144,23 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
     } catch (err) {
       if (err instanceof SessionExpiredError) { redirectToLogin(); return }
       showLotError(id, err instanceof TypeError ? CONNECTION_ERROR : "We couldn't remove that lot. Please try again.")
+    }
+  }
+
+  async function handleSaveValue(value: number | null) {
+    const { grading, grade } = lots[0]
+    if (!grading || !grade) return
+    setValueBusy(true)
+    setValueError('')
+    try {
+      await setGradedValue({ card_id: cardId, grading, grade }, value)
+      await refetchLots()
+      setValuing(false)
+    } catch (err) {
+      if (err instanceof SessionExpiredError) { redirectToLogin(); return }
+      setValueError(err instanceof TypeError ? CONNECTION_ERROR : "We couldn't save that value. Please try again.")
+    } finally {
+      setValueBusy(false)
     }
   }
 
@@ -225,7 +246,9 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
   const sourceLabel = isGraded(group.grading)
     ? basis.kind === 'ebay'
       ? `eBay est.${basis.sales > 0 ? ` · ${basis.sales} recent sale${basis.sales === 1 ? '' : 's'}` : ''}`
-      : 'Valued at cost'
+      : basis.kind === 'manual'
+        ? basis.setAt ? `Set ${formatLotDate(basis.setAt)}` : 'Set by you'
+        : 'Valued at cost'
     : hasTcg ? 'TCGplayer market' : card?.estimate ? 'eBay est.' : 'TCGplayer market'
 
   const idx = order.findIndex(h => h.cardId === cardId && h.g === g)
@@ -254,8 +277,8 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
 
   function openAdd() {
     // A new purchase joins THIS holding, so default the picker to its condition
-    // (market is null for a graded holding, so the price field starts empty).
-    setAddPrice(market != null ? market.toFixed(2) : '')
+    // (a slab's value is an estimate, not what was paid, so that field starts empty).
+    setAddPrice(market != null && !isGraded(group.grading) ? market.toFixed(2) : '')
     setAddQty('1')
     setAddCondition({ grading: group.grading ?? DEFAULT_GRADING, grade: group.grade ?? DEFAULT_GRADE })
     setAdding(true)
@@ -372,9 +395,14 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
               <div className={styles.statCell}>
                 {/* "Market now" would be a lie for a slab we couldn't price: the
                     figure shown is what was paid, not what it's worth today */}
-                <span className="stat-label">{atCost ? 'Valued at' : 'Market now'}</span>
+                <span className="stat-label">{atCost ? 'Valued at' : basis.kind === 'manual' ? 'Your value each' : 'Market now'}</span>
                 <div className={`${styles.statValue} num`}>{money(atCost ? m.avg : market)}</div>
                 <div className={styles.statSub}>{sourceLabel}</div>
+                {isGraded(group.grading) && !valuing && (
+                  <button className={`${styles.actionBtn} ${styles.valueBtn}`} onClick={() => { setValueError(''); setValuing(true) }}>
+                    {basis.kind === 'manual' ? 'Update value' : 'Set current value'}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -382,7 +410,7 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
               <div className={styles.barRow}>
                 <div className={`${styles.barLine} num`}>
                   <span>paid {money(m.minPaid)} – {money(m.maxPaid)}</span>
-                  <span>break-even at {money(m.avg)} · market {money(market)}</span>
+                  <span>break-even at {money(m.avg)} · {basis.kind === 'manual' ? 'your value' : 'market'} {money(market)}</span>
                 </div>
                 <div className={styles.bar}>
                   <span
@@ -391,6 +419,24 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
                   />
                   <span className={styles.barMarker} style={{ left: `${fillPct}%` }} />
                 </div>
+              </div>
+            )}
+
+            {valuing && (
+              <div className={styles.addRow}>
+                <div className={styles.addHead}>Set current value</div>
+                <p className={styles.valueNote}>
+                  Applies to every {conditionLabel(group.grading, group.grade)} copy of this card you own.
+                  It stays until you change or remove it.
+                </p>
+                <GradedValueForm
+                  initial={basis.kind === 'manual' ? market : null}
+                  busy={valueBusy}
+                  error={valueError}
+                  onSave={handleSaveValue}
+                  onClear={basis.kind === 'manual' ? () => handleSaveValue(null) : undefined}
+                  onCancel={() => setValuing(false)}
+                />
               </div>
             )}
 
@@ -492,7 +538,9 @@ function HoldingInner({ cardId, g, activeId }: { cardId: string; g: string; acti
           cardId={cardId}
           title="Market price vs. your cost"
           segmentedRange
-          currentPrice={market}
+          // The chart plots the raw card's history, so an owner's slab value
+          // would show up as a false spike on its last day.
+          currentPrice={basis.kind === 'manual' ? null : market}
           avgCost={m.avg}
           purchases={markers}
         />

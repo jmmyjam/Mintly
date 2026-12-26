@@ -33,6 +33,7 @@ function lot(overrides: Partial<PortfolioCard> = {}): PortfolioCard {
     // carries non-null values (see PortfolioCard in api.ts).
     price_source: null,
     price_sample: null,
+    price_set_at: null,
     grading: null,
     grade: null,
     ...overrides,
@@ -128,6 +129,7 @@ describe('priceBasis', () => {
       current_price: over.current_price ?? null,
       price_source: over.price_source ?? null,
       price_sample: over.price_sample ?? null,
+      price_set_at: over.price_set_at ?? null,
     })
 
   it('reads a plain price as market', () => {
@@ -142,6 +144,11 @@ describe('priceBasis', () => {
   it('treats a missing comp count as zero rather than undefined', () => {
     expect(basisOf({ current_price: 900, price_source: 'ebay_graded' }))
       .toEqual({ kind: 'ebay', sales: 0 })
+  })
+
+  it("reads the owner's own figure as manual, with its date", () => {
+    expect(basisOf({ current_price: 900, price_source: 'manual', price_set_at: '2026-12-26T00:00:00' }))
+      .toEqual({ kind: 'manual', setAt: '2026-12-26T00:00:00' })
   })
 
   it('reads no price as at-cost', () => {

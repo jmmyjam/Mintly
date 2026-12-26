@@ -19,6 +19,7 @@ function lot(over: Partial<PortfolioCard> = {}): PortfolioCard {
     // carries non-null values (see PortfolioCard in api.ts).
     price_source: null,
     price_sample: null,
+    price_set_at: null,
     grading: null,
     grade: null,
     ...over,

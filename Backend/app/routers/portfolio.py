@@ -10,13 +10,16 @@ import os
 from dotenv import load_dotenv
 
 from app.database import get_db
-from app.models import Portfolio, PortfolioCard, CardPriceSnapshot
+from app.models import (
+    Portfolio, PortfolioCard, CardPriceSnapshot, GradedManualValue, GradedPriceSnapshot,
+    utcnow,
+)
 from app.routers.auth import get_current_user
 from app.routers import cards as cards_router
 from app.services import card_catalog, tcgcsv
 from app.services.price_history import (
     extract_price, record_snapshots, change_baselines, price_change, latest_prices,
-    latest_graded_prices,
+    latest_graded_prices, GRADED_MAX_AGE_DAYS, Holding,
 )
 from app.services.rate_limit import rate_limit
 
@@ -128,6 +131,14 @@ class UpdateCardRequest(BaseModel):
         if self.grading is not None:
             self.grading, self.grade = _clean_condition(self.grading, self.grade)
         return self
+
+
+class GradedValueRequest(BaseModel):
+    card_id: str
+    grading: str
+    grade: str = Field(..., max_length=24)
+    # Per copy. None clears it, handing the slab back to automatic pricing.
+    value: float | None = Field(..., gt=0, le=100_000_000)
 
 
 # Portfolio names: trimmed, 1-60 chars. Uniqueness (case-insensitive, per user)
@@ -304,6 +315,34 @@ def _name_taken(db: Session, user, name: str, exclude_id: int | None = None) -> 
     return db.query(q.exists()).scalar()
 
 
+def _manual_value_log(db: Session, user) -> list[GradedManualValue]:
+    """Every value the user has set or removed on a slab, oldest first."""
+    return (db.query(GradedManualValue)
+            .filter(GradedManualValue.user_id == user.id)
+            .order_by(GradedManualValue.set_at, GradedManualValue.id)
+            .all())
+
+
+def _manual_values(db: Session, user) -> dict[Holding, GradedManualValue]:
+    """The user's current value for each slab; a removed one is absent."""
+    latest = {(r.card_id, r.grader, r.grade): r for r in _manual_value_log(db, user)}
+    return {holding: row for holding, row in latest.items() if row.value is not None}
+
+
+def _prune_manual_values(db: Session, user) -> None:
+    """Drop values for slabs the user no longer holds in any portfolio, so
+    re-adding one later doesn't resurrect a forgotten figure. The caller commits."""
+    log = _manual_value_log(db, user)
+    if not log:
+        return
+    db.flush()
+    held = set(db.query(PortfolioCard.card_id, PortfolioCard.grading, PortfolioCard.grade)
+               .filter(PortfolioCard.user_id == user.id).distinct().tuples())
+    for row in log:
+        if (row.card_id, row.grader, row.grade) not in held:
+            db.delete(row)
+
+
 # ----- Routes ----------------------------------------------------------------
 
 @router.get("/portfolios")
@@ -383,6 +422,7 @@ def delete_portfolio(portfolio_id: int, current_user=Depends(get_current_user), 
         PortfolioCard.user_id == current_user.id,
     ).delete(synchronize_session=False)
     db.delete(portfolio)
+    _prune_manual_values(db, current_user)
     db.commit()
     return {"message": "Portfolio deleted"}
 
@@ -541,6 +581,7 @@ def get_portfolio(
     # would put a multi-second third-party fetch on the portfolio page.
     graded = latest_graded_prices(
         db, [(c.card_id, c.grading, c.grade) for c in cards if _is_graded(c.grading)])
+    manual = _manual_values(db, current_user)
     # Each card's daily-change baseline (the most recent prior-day snapshot,
     # stepping past a close that already equals the current price)
     prev = change_baselines(db, prices)
@@ -552,12 +593,17 @@ def get_portfolio(
         # exact grade) when the daily fill has found one recently enough, and
         # otherwise stays at current_price=None, which is the phase-1 behavior:
         # the frontend values it at cost and shows an em dash for P&L.
-        slab = graded.get((c.card_id, c.grading, c.grade)) if _is_graded(c.grading) else None
-        price_source = price_sample = None
+        # The owner's own value beats both: they entered it on purpose, so an
+        # automatic price must not silently replace it.
+        price_source = price_sample = price_set_at = None
         if _is_graded(c.grading):
-            current_price = slab[0] if slab else None
-            if slab:
-                price_source, price_sample = "ebay_graded", slab[2]
+            holding = (c.card_id, c.grading, c.grade)
+            own, slab = manual.get(holding), graded.get(holding)
+            current_price = None
+            if own:
+                current_price, price_source, price_set_at = own.value, "manual", own.set_at
+            elif slab:
+                current_price, price_source, price_sample = slab[0], "ebay_graded", slab[2]
         else:
             current_price = prices.get(c.card_id)
         gain_loss = round((current_price - c.purchase_price) * c.quantity, 2) if current_price is not None else None
@@ -584,12 +630,12 @@ def get_portfolio(
             "image_url": images.get(c.card_id),
             "grading": c.grading,
             "grade": c.grade,
-            # Only set for a slab priced from eBay comps: "ebay_graded" plus the
-            # number of sales behind the median, so the UI can label an estimate
-            # as one (and say how thin it is) instead of passing it off as a
-            # TCGplayer market price.
+            # Only set for a slab, so the UI never passes these off as a TCGplayer
+            # market price: "ebay_graded" plus the number of sales behind the
+            # median, or "manual" plus when the owner entered it.
             "price_source": price_source,
             "price_sample": price_sample,
+            "price_set_at": price_set_at,
         })
     return result
 
@@ -608,34 +654,73 @@ def get_portfolio_history(
     if not cards:
         return []
 
-    quantities: dict[str, int] = {}
+    raw_qty: dict[str, int] = {}
+    slab_qty: dict[Holding, int] = {}
+    slab_cost: dict[Holding, float] = {}
     for c in cards:
-        quantities[c.card_id] = quantities.get(c.card_id, 0) + c.quantity
+        if _is_graded(c.grading):
+            holding = (c.card_id, c.grading, c.grade)
+            slab_qty[holding] = slab_qty.get(holding, 0) + c.quantity
+            slab_cost[holding] = slab_cost.get(holding, 0) + c.purchase_price * c.quantity
+        else:
+            raw_qty[c.card_id] = raw_qty.get(c.card_id, 0) + c.quantity
+    card_ids = {c.card_id for c in cards}
 
     # Portfolio value history is derived from the shared card-price snapshots
     # (headline rows only — per-variant rows would overwrite the real price),
-    # scoped to the cards this user holds
+    # scoped to the cards this user holds. A slab's own card is included for its
+    # dates alone, so an all-graded portfolio still gets a chart.
     snapshots = (
         db.query(CardPriceSnapshot)
         .filter(
-            CardPriceSnapshot.card_id.in_(quantities),
+            CardPriceSnapshot.card_id.in_(card_ids),
             CardPriceSnapshot.variant == "",
         )
         .order_by(CardPriceSnapshot.snapshot_date)
         .all()
     )
+    raw_by_day: dict[date, dict[str, float]] = {}
+    for s in snapshots:
+        raw_by_day.setdefault(s.snapshot_date.date(), {})[s.card_id] = s.price
+
+    auto_by_day: dict[date, dict[Holding, float]] = {}
+    own_by_day: dict[date, dict[Holding, float | None]] = {}
+    if slab_qty:
+        slab_rows = (
+            db.query(GradedPriceSnapshot)
+            .filter(GradedPriceSnapshot.card_id.in_({h[0] for h in slab_qty}))
+            .order_by(GradedPriceSnapshot.snapshot_date)
+        )
+        for r in slab_rows:
+            holding = (r.card_id, r.grader, r.grade)
+            if holding in slab_qty and r.price is not None:
+                auto_by_day.setdefault(r.snapshot_date.date(), {})[holding] = r.price
+        for r in _manual_value_log(db, current_user):
+            holding = (r.card_id, r.grader, r.grade)
+            if holding in slab_qty:
+                own_by_day.setdefault(r.set_at.date(), {})[holding] = r.value
 
     # One point per day; carry each card's last known price forward so days
     # missing a snapshot for some cards still get a full portfolio total
-    by_day: dict[date, dict[str, float]] = {}
-    for s in snapshots:
-        by_day.setdefault(s.snapshot_date.date(), {})[s.card_id] = s.price
-
-    latest_prices: dict[str, float] = {}
+    raw_now: dict[str, float] = {}
+    auto_now: dict[Holding, tuple[float, date]] = {}
+    own_now: dict[Holding, float | None] = {}
     history = []
-    for day in sorted(by_day):
-        latest_prices.update(by_day[day])
-        total = sum(price * quantities[card_id] for card_id, price in latest_prices.items())
+    for day in sorted({*raw_by_day, *auto_by_day, *own_by_day}):
+        raw_now.update(raw_by_day.get(day, {}))
+        auto_now.update({h: (price, day) for h, price in auto_by_day.get(day, {}).items()})
+        own_now.update(own_by_day.get(day, {}))
+        total = sum(price * raw_qty.get(card_id, 0) for card_id, price in raw_now.items())
+        # Same order of preference as GET /portfolio, so the chart's last point
+        # agrees with the headline total: own value, recent slab price, cost
+        for holding, qty in slab_qty.items():
+            own, auto = own_now.get(holding), auto_now.get(holding)
+            if own is not None:
+                total += own * qty
+            elif auto and (day - auto[1]).days <= GRADED_MAX_AGE_DAYS:
+                total += auto[0] * qty
+            else:
+                total += slab_cost[holding]
         history.append({"date": day.isoformat(), "total_value": round(total, 2)})
     return history
 
@@ -705,6 +790,35 @@ def get_set_completion(
     return result
 
 
+@router.put("/portfolio/graded-value")
+def set_graded_value(body: GradedValueRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """Set (or clear, with value=null) what the owner says a slab is worth per copy."""
+    if not _is_graded(body.grading):
+        raise HTTPException(status_code=400, detail="Only graded cards can have their value set by hand.")
+    holding = dict(card_id=body.card_id, grade=body.grade)
+    held = db.query(PortfolioCard.id).filter_by(
+        user_id=current_user.id, grading=body.grading, **holding).first()
+    if held is None:
+        raise HTTPException(status_code=404, detail="Card not found in portfolio")
+    log = (db.query(GradedManualValue)
+           .filter_by(user_id=current_user.id, grader=body.grading, **holding)
+           .order_by(GradedManualValue.set_at, GradedManualValue.id).all())
+    now = utcnow()
+    today = log.pop() if log and log[-1].set_at.date() == now.date() else None
+    if body.value is None and not (log and log[-1].value is not None):
+        # Nothing from an earlier day to end, so leave no trace of today's entry
+        if today:
+            db.delete(today)
+    else:
+        if today is None:
+            today = GradedManualValue(user_id=current_user.id, grader=body.grading, **holding)
+            db.add(today)
+        today.value = body.value
+        today.set_at = now
+    db.commit()
+    return {"message": "Value removed" if body.value is None else "Value saved"}
+
+
 @router.patch("/portfolio/{portfolio_card_id}")
 def update_card(portfolio_card_id: int, body: UpdateCardRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     card = db.query(PortfolioCard).filter(
@@ -722,6 +836,7 @@ def update_card(portfolio_card_id: int, body: UpdateCardRequest, current_user=De
     if body.grading is not None:
         card.grading = body.grading
         card.grade = body.grade
+        _prune_manual_values(db, current_user)
     db.commit()
     return {"message": "Card updated"}
 
@@ -735,5 +850,6 @@ def remove_card(portfolio_card_id: int, current_user=Depends(get_current_user), 
     if not card:
         raise HTTPException(status_code=404, detail="Card not found in portfolio")
     db.delete(card)
+    _prune_manual_values(db, current_user)
     db.commit()
     return {"message": "Card removed"}
