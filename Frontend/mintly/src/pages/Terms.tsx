@@ -2,7 +2,7 @@ export default function Terms() {
   return (
     <div className="page legal-page">
       <h1>Terms of Service</h1>
-      <p className="legal-updated">Last updated: December 25, 2026</p>
+      <p className="legal-updated">Last updated: December 28, 2026</p>
 
       <h2>1. The service</h2>
       <p>
@@ -32,8 +32,8 @@ export default function Terms() {
       <h2>3. Prices and data</h2>
       <p>
         Card data and images are provided by the Pokémon TCG API, and price
-        figures originate from TCGplayer, retrieved through the Pokémon TCG
-        API or through TCGCSV, a daily mirror of TCGplayer price data. For
+        figures originate from TCGplayer, retrieved through TCGCSV, a daily
+        mirror of TCGplayer price data, or through the Pokémon TCG API. For
         cards TCGplayer does not price, Mintly may also show an estimate
         derived from recent completed and sold listings on eBay, along with a
         per-card price history built from the daily prices Mintly records over

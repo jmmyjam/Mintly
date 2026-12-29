@@ -166,8 +166,7 @@ def run_main(monkeypatch):
     monkeypatch.setattr(snapshot_all, "_PAGE_SIZE", 2)
     monkeypatch.setattr(snapshot_all.time, "sleep", lambda s: None)
     monkeypatch.setattr(snapshot_all, "SessionLocal", TestingSessionLocal)
-    # no set resolves by default — keeps the tcgcsv fill and the price sanity
-    # check off the network; fake_tcgcsv re-patches this for its one set
+    # no set resolves by default — keeps the tcgcsv passes off the network; fake_tcgcsv re-patches this for its one set
     monkeypatch.setattr(snapshot_all.tcgcsv, "group_id_for_set",
                         lambda name, set_id=None: None)
     # every image URL verifies clean by default — keeps the image check off
@@ -710,15 +709,19 @@ def test_no_tcgcsv_flag_also_skips_dropped_recovery(run_main, monkeypatch):
     assert called == []
 
 
-# ---- Price sanity check against the TCGCSV mirror ---------------------------
-# Upstream sometimes serves the WRONG product's price (a [Staff] promo mapped
-# onto the regular card) or a junk figure; a >=3x divergence from TCGplayer's
-# own mirror, on a name-and-number match, means TCGplayer wins.
+# ---- TCGCSV is the main price source ---------------------------------------
+# pokemontcg.io relays TCGplayer prices but froze them on Oct 15 2026 (and has
+# mapped cards to the wrong product before), so a name-and-number match in the
+# TCGCSV mirror replaces whatever upstream said.
+
+FROZEN = "2026/10/15"
+
 
 def priced_card(card_id: str, price: float, name: str = "Mega Card ex",
-                number: str = "188") -> dict:
+                number: str = "188", updated: str = FROZEN) -> dict:
     card = mega_card(card_id, number=number, name=name)
-    card["tcgplayer"] = {"prices": {"holofoil": {"market": price}}}
+    card["tcgplayer"] = {"updatedAt": updated,
+                         "prices": {"holofoil": {"market": price}}}
     return card
 
 
@@ -729,52 +732,131 @@ def priced_crawl(*cards: dict) -> "snapshot_all.Crawl":
         prices={c["id"]: extract_price(c) for c in cards})
 
 
-def test_sanity_check_overrides_wildly_diverging_upstream_price(fake_tcgcsv):
-    # upstream says $900 for a card TCGplayer's own mirror prices at $250
-    card = priced_card("me9-1", 900.0)
-    crawl = priced_crawl(card)
-    result = snapshot_all.price_sanity_check(crawl)
+def mirror_with(monkeypatch, **product) -> None:
+    """A one-product mirror for Mega Set #188."""
+    monkeypatch.setattr(snapshot_all.tcgcsv, "group_id_for_set",
+                        lambda name, set_id=None: 24380 if name == "Mega Set" else None)
+    monkeypatch.setattr(
+        snapshot_all.tcgcsv, "candidates_for_group",
+        lambda gid: {"188": [{"name": "Mega Card ex", "productId": 9, **product}]})
 
-    assert result.replaced == {"me9-1": 250.0}
+
+@pytest.mark.parametrize("upstream_price", [900.0, 260.0])
+def test_reprice_replaces_upstream_prices(fake_tcgcsv, upstream_price):
+    # however close upstream's figure is, it may be months old
+    card = priced_card("me9-1", upstream_price)
+    crawl = priced_crawl(card)
+    result = snapshot_all.tcgcsv_reprice(crawl)
+
+    assert result.prices == {"me9-1": 250.0}
     assert crawl.prices["me9-1"] == 250.0            # the snapshot follows
     assert card["tcgplayer"]["prices"]["holofoil"]["market"] == 250.0
     assert card["tcgplayer"]["priceSource"] == "tcgcsv"
+    # CardDetail shows this date, so it must describe the new price
+    assert card["tcgplayer"]["updatedAt"] == utcnow().strftime("%Y/%m/%d")
 
 
-def test_sanity_check_leaves_agreeing_prices_alone(fake_tcgcsv):
-    card = priced_card("me9-1", 260.0)               # ~4% off — normal lag
-    crawl = priced_crawl(card)
-    result = snapshot_all.price_sanity_check(crawl)
-
-    assert result.replaced == {}
-    assert crawl.prices["me9-1"] == 260.0
-    assert "priceSource" not in card["tcgplayer"]
-
-
-def test_sanity_check_requires_a_name_match(fake_tcgcsv):
+def test_reprice_requires_a_name_match(fake_tcgcsv):
     # same set + number but a different card name: a number-only match is not
     # enough evidence to override a real price (merged groups reuse numbers)
-    card = priced_card("me9-9", 900.0, name="Some Other Card")
-    crawl = priced_crawl(card)
-    result = snapshot_all.price_sanity_check(crawl)
-
-    assert result.replaced == {}
+    crawl = priced_crawl(priced_card("me9-9", 900.0, name="Some Other Card"))
+    assert snapshot_all.tcgcsv_reprice(crawl).prices == {}
     assert crawl.prices["me9-9"] == 900.0
 
 
-def test_sanity_corrected_price_lands_in_catalog_and_history(run_main, fake_tcgcsv):
+@pytest.mark.parametrize("name, prices", [
+    # only the event copy is priced, not the card itself
+    ("Mega Card ex - 188 (Worlds 10) [Staff]", {"holofoil": {"market": 250.0}}),
+    ("Mega Card ex - 188 [1st Place]", {"holofoil": {"market": 250.0}}),
+    # market under 1% of the cheapest listing (seen on Scizor ex)
+    ("Mega Card ex", {"holofoil": {"market": 0.53, "low": 250.0}}),
+    # a lone listing under a finish the card was never printed in (Meditite)
+    ("Mega Card ex", {"holofoil": {"mid": 0.10, "low": 0.10},
+                      "normal": {"market": 0.67, "low": 0.25}}),
+])
+def test_reprice_rejects_unbelievable_figures(monkeypatch, name, prices):
+    mirror_with(monkeypatch, name=name, prices=prices)
+    crawl = priced_crawl(priced_card("me9-1", 100.0))
+    assert snapshot_all.tcgcsv_reprice(crawl).prices == {}
+    assert crawl.prices == {"me9-1": 100.0}
+
+
+@pytest.mark.parametrize("name, prices", [
+    # this bracket names the regular printing, not an event stamp
+    ("Mega Card ex [Professor Oak]", {"holofoil": {"market": 120.0}}),
+    # rare cards do sell far below a lone wishful listing
+    ("Mega Card ex", {"holofoil": {"market": 120.0, "low": 10000.0}}),
+])
+def test_reprice_accepts_unusual_but_real_figures(monkeypatch, name, prices):
+    mirror_with(monkeypatch, name=name, prices=prices)
+    crawl = priced_crawl(priced_card("me9-1", 100.0))
+    assert snapshot_all.tcgcsv_reprice(crawl).prices == {"me9-1": 120.0}
+
+
+def _stored_and_snapshots(card_id: str):
+    db = TestingSessionLocal()
+    try:
+        return (card_catalog.get_card(db, card_id).data["tcgplayer"],
+                [s.price for s in db.query(CardPriceSnapshot)
+                 .filter(CardPriceSnapshot.card_id == card_id)])
+    finally:
+        db.close()
+
+
+def _seed_mirror_priced(price: float, updated: str) -> None:
+    card = priced_card("me9-1", price, updated=updated)
+    card["tcgplayer"]["priceSource"] = "tcgcsv"
+    card["tcgplayer"]["prices"]["normal"] = {"market": 1.0}
+    db = TestingSessionLocal()
+    card_catalog.upsert_cards(db, [card], keep_stored_prices=False)
+    db.close()
+
+
+def test_repriced_card_lands_in_catalog_and_history(run_main, fake_tcgcsv):
+    pages = three_pages()
+    pages[2][0] = priced_card("me9-1", 260.0)
+    assert run_main(pages=pages) == 0
+
+    stored, snapshots = _stored_and_snapshots("me9-1")
+    assert stored["prices"]["holofoil"]["market"] == 250.0
+    assert stored["priceSource"] == "tcgcsv"
+    assert snapshots == [250.0]
+
+
+def test_mirror_outage_never_records_upstreams_older_price(run_main):
+    # run_main resolves no set, i.e. TCGCSV is unreachable. Recording upstream's
+    # frozen $900 would spike the chart for a day and fire watchlist alerts.
+    _seed_mirror_priced(250.0, updated="2026/12/28")
     pages = three_pages()
     pages[2][0] = priced_card("me9-1", 900.0)
     assert run_main(pages=pages) == 0
 
+    stored, snapshots = _stored_and_snapshots("me9-1")
+    assert stored["prices"]["holofoil"]["market"] == 250.0
+    assert snapshots == []  # headline and per-finish: a gap beats a wrong point
+
+
+def test_upstream_takes_over_when_its_price_is_newer(run_main):
+    _seed_mirror_priced(250.0, updated="2026/12/28")
+    pages = three_pages()
+    pages[2][0] = priced_card("me9-1", 300.0, updated="2027/01/05")
+    assert run_main(pages=pages) == 0
+
+    stored, snapshots = _stored_and_snapshots("me9-1")
+    assert stored["prices"]["holofoil"]["market"] == 300.0
+    assert snapshots == [300.0]
+
+
+def test_recovery_applies_the_reprice_rules(monkeypatch):
+    # a dropped page must not be the day a card takes its [Staff] copy's price
+    mirror_with(monkeypatch, name="Mega Card ex - 188 [Staff]",
+                prices={"holofoil": {"market": 900.0}})
     db = TestingSessionLocal()
     try:
-        stored = card_catalog.get_card(db, "me9-1").data
-        assert stored["tcgplayer"]["prices"]["holofoil"]["market"] == 250.0
-        assert stored["tcgplayer"]["priceSource"] == "tcgcsv"
-        snap = (db.query(CardPriceSnapshot)
-                  .filter(CardPriceSnapshot.card_id == "me9-1").one())
-        assert snap.price == 250.0
+        card_catalog.upsert_cards(db, [priced_card("me9-1", 100.0)])
+        result = snapshot_all.recover_dropped(db, snapshot_all.Crawl(dropped=[7]))
+        assert result.candidates == 1
+        assert result.prices == {}
     finally:
         db.close()
 

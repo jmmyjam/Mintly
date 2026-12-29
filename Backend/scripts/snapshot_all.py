@@ -1,19 +1,19 @@
 """Daily job: snapshot the market price of every card, so price history is
 gap-free instead of only covering cards someone happened to browse.
 
-Pages the full Pokemon TCG card list, extracts each card's TCGPlayer price, and
-records one snapshot per card per UTC day. Cards with no TCGPlayer price (the
-newest sets lag upstream, plus ~1.6k old oddballs) get two more chances, in
-order of accuracy: first real TCGplayer prices from the TCGCSV nightly mirror
-(`tcgcsv_fill` — matched by set + card number, injected into the card dicts so
-the catalog stores them like any other TCGplayer price; `--no-tcgcsv` skips),
-then an eBay sold-listings estimate for whatever TCGCSV couldn't match (the
-same estimator CardDetail's fallback uses), newest sets first, paced
-(`--ebay-pause`) and capped (`--max-ebay`) so the job can't hammer eBay.
-Cards upstream DOES price are cross-checked against the same TCGCSV mirror
-(`price_sanity_check`): a ≥3x divergence on a name-and-number-matched product
-means upstream's block maps the wrong product (e.g. a [Staff] promo) or holds
-a junk figure, and TCGplayer's own number wins.
+Pages the full Pokemon TCG card list from pokemontcg.io for the cards
+themselves, prices them, and records one snapshot per card per UTC day. Prices
+come from, in order:
+  1. TCGCSV, a nightly mirror of TCGplayer's own prices, matched by set + card
+     number + name and injected into the card dicts so the catalog stores them
+     like any other TCGplayer price (`tcgcsv_reprice` for cards pokemontcg.io
+     also prices, `tcgcsv_fill` for ones it doesn't; `--no-tcgcsv` skips both).
+  2. pokemontcg.io's relayed TCGplayer price, for cards TCGCSV can't match. It
+     has been frozen at Oct 15, 2026, so an earlier TCGCSV price beats it
+     (`keep_newer_stored`).
+  3. An eBay sold-listings estimate for cards neither can price (the same
+     estimator CardDetail's fallback uses), newest sets first, paced
+     (`--ebay-pause`) and capped (`--max-ebay`) so the job can't hammer eBay.
 Card image URLs are HEAD-checked once each (`image_fill`): where upstream's
 image CDN 404s (it answers with a card-back PNG browsers render as artwork),
 the card is re-pointed at the TCGplayer product scan from the same mirror.
@@ -37,7 +37,7 @@ not need to be running.
     venv/bin/python scripts/snapshot_all.py               # all cards
     venv/bin/python scripts/snapshot_all.py --max-pages 2 --max-ebay 0 --no-tcgcsv  # smoke test
 
-Scheduled daily via launchd (see HANDOFF "Daily snapshot job" / the LaunchAgent plist).
+Scheduled daily by cron on the production server only (see HANDOFF "Daily snapshot job").
 """
 import argparse
 import copy
@@ -64,7 +64,7 @@ from app.services import (  # noqa: E402
     watchlist_alerts,
 )
 from app.services.price_history import (  # noqa: E402
-    extract_price, graded_recorded_today, record_graded_snapshot,
+    extract_price, graded_recorded_today, headline_variant, record_graded_snapshot,
     record_snapshots, record_variant_snapshots, recorded_today,
 )
 
@@ -148,11 +148,12 @@ class TcgcsvFill:
 
 
 @dataclass
-class SanityFill:
-    """What the price sanity check did: upstream prices replaced with the
-    TCGplayer figure from the TCGCSV mirror where the two wildly disagree."""
-    replaced: dict[str, float] = field(default_factory=dict)
-    sets_checked: int = 0
+class RepriceFill:
+    """What the TCGCSV repricing did: cards upstream priced that now carry
+    TCGplayer's current figure instead."""
+    prices: dict[str, float] = field(default_factory=dict)
+    sets_matched: int = 0
+    sets_unmatched: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -206,8 +207,6 @@ class DroppedFill:
     prices: dict[str, float] = field(default_factory=dict)
     cards: list[dict] = field(default_factory=list)  # recovered dicts, re-upserted
     candidates: int = 0   # catalog cards this run never crawled (= dropped-page cards)
-    sets_matched: int = 0
-    sets_unmatched: list[str] = field(default_factory=list)
 
 
 def _get_page(page: int) -> dict | None:
@@ -418,15 +417,23 @@ def fetch_all_prices(max_pages: int = 0) -> Crawl:
     return crawl
 
 
+def _price_date() -> str:
+    # pokemontcg.io's updatedAt format, so the two compare as strings
+    return utcnow().strftime("%Y/%m/%d")
+
+
 def _apply_tcgcsv_block(card: dict, candidate: dict) -> None:
     """Inject a picked TCGCSV product's prices into a card dict. The
     priceSource mark keeps the request-path catalog refresh from overwriting
-    the block with upstream's figure (see upsert_cards); any existing
-    url/updatedAt survives alongside — a direct TCGplayer product url is added
-    only when the card has none (the buy links on CardDetail read it)."""
+    the block with upstream's figure (see upsert_cards). updatedAt is stamped
+    because CardDetail shows it and keep_newer_stored compares it; upstream's
+    own date would describe the price being replaced. An existing url survives —
+    a direct TCGplayer product url is added only when the card has none (the buy
+    links on CardDetail read it)."""
     block = card.setdefault("tcgplayer", {})
     block["prices"] = candidate["prices"]
     block["priceSource"] = "tcgcsv"
+    block["updatedAt"] = _price_date()
     if not block.get("url") and candidate.get("productId"):
         block["url"] = f"https://www.tcgplayer.com/product/{candidate['productId']}"
 
@@ -509,6 +516,7 @@ def _make_variety(base_card: dict, candidate: dict) -> dict | None:
         "tcgplayer": {
             "prices": prices,
             "priceSource": "tcgcsv",
+            "updatedAt": _price_date(),
             "url": f"https://www.tcgplayer.com/product/{pid}",
         },
         "varietyOf": base_card["id"],
@@ -558,26 +566,40 @@ def variety_fill(crawl: Crawl) -> VarietyFill:
     return fill
 
 
-# A priced card's upstream figure and TCGplayer's own current figure for the
-# same product should be near-identical (upstream mirrors TCGplayer with a few
-# days' lag). Divergence past this factor means upstream's block points at the
-# wrong product or carries a junk figure — observed live July 23, 2026:
-# swshp-SWSH066 served at the [Staff] promo's $580.92 against the regular
-# card's $98.49 market, and neo4-107 (Shining Charizard) at a $19.99 outlier
-# against a $3,998.99 market.
-_SANITY_RATIO = 3.0
+# TCGplayer occasionally publishes a nonsense market price (seen Dec 28, 2026:
+# Scizor ex ex10-108 at $0.53 with its cheapest listing at $250). The bar is
+# this low because rare cards really do sell far below a lone wishful listing
+# (a $120 Lugia beside one at $10,000).
+_JUNK_MARKET_SHARE = 0.01
 
 
-def price_sanity_check(crawl: Crawl) -> SanityFill:
-    """Cross-check every upstream-priced card against the TCGplayer figure the
-    TCGCSV mirror reports for the same set + number + NAME; where they diverge
-    by ≥ _SANITY_RATIO, TCGplayer's own data wins: the card dict's prices block
-    is replaced (marked priceSource so the request-path refresh can't undo it)
-    and crawl.prices corrected, so the snapshot, catalog row, and variant rows
-    that follow all record the sane figure. The name match is required — for a
-    number several products share, overriding a real price on a number-only
-    match would risk pricing the wrong card entirely."""
-    fill = SanityFill()
+def _believable(candidate: dict, upstream: dict) -> bool:
+    """Whether a name-matched TCGCSV product may replace a price upstream
+    already supplied. An unpriced card takes any match; replacing a real price
+    needs better evidence."""
+    if tcgcsv.is_prize_stamped(candidate):
+        return False  # only event copies are priced today, not the card itself
+    headline = headline_variant({"tcgplayer": {"prices": candidate["prices"]}})
+    if headline is None:
+        return False
+    market, low = headline.get("market"), headline.get("low")
+    if market is None:
+        # A lone listing can sit under a finish the card was never printed in
+        # and outrank the real one, so asking prices don't beat a sales figure
+        return (headline_variant(upstream) or {}).get("market") is None
+    return not low or market >= low * _JUNK_MARKET_SHARE
+
+
+def tcgcsv_reprice(crawl: Crawl) -> RepriceFill:
+    """Replace every upstream price TCGCSV can match by set + number + NAME with
+    TCGplayer's current figure, in the card dicts and in crawl.prices.
+
+    Upstream only relays TCGplayer prices, and does it badly: it has mapped
+    cards to the wrong product (swshp-SWSH066 at its [Staff] promo's price), and
+    since Oct 15, 2026 it has served the same frozen prices every day. The name
+    match is required because merged groups reuse numbers across cards.
+    Unmatched cards keep upstream's price."""
+    fill = RepriceFill()
     by_set: dict[tuple, list[dict]] = {}
     for card in crawl.cards:
         if card.get("id") in crawl.prices and card.get("name"):
@@ -591,30 +613,49 @@ def price_sanity_check(crawl: Crawl) -> SanityFill:
             group_id = tcgcsv.group_id_for_set(set_name, set_id)
             candidates = tcgcsv.candidates_for_group(group_id) if group_id else {}
         except Exception as exc:
-            log.warning("  sanity %-24s lookup error: %s", set_name, exc)
-            continue
+            log.warning("  reprice %-23s lookup error: %s", set_name, exc)
+            candidates = {}
         if not candidates:
+            fill.sets_unmatched.append(set_name or "?")
             continue
-        fill.sets_checked += 1
+        fill.sets_matched += 1
         for card in cards_in_set:
             candidate = tcgcsv.pick_candidate(
                 candidates.get(tcgcsv.norm_number(card.get("number") or "")),
                 card["name"], require_name=True)
-            tcgplayer_price = (
-                extract_price({"tcgplayer": {"prices": candidate["prices"]}})
-                if candidate else None)
-            upstream_price = crawl.prices[card["id"]]
-            if not tcgplayer_price or not upstream_price:
-                continue
-            if (upstream_price < tcgplayer_price * _SANITY_RATIO
-                    and tcgplayer_price < upstream_price * _SANITY_RATIO):
+            if candidate is None or not _believable(candidate, card):
                 continue
             _apply_tcgcsv_block(card, candidate)
-            crawl.prices[card["id"]] = tcgplayer_price
-            fill.replaced[card["id"]] = tcgplayer_price
-            log.info("  sanity %-18s upstream $%.2f vs TCGplayer $%.2f — "
-                     "using TCGplayer", card["id"], upstream_price, tcgplayer_price)
+            fill.prices[card["id"]] = crawl.prices[card["id"]] = extract_price(card)
+    if fill.sets_unmatched:
+        log.warning("  reprice: no TCGCSV prices for set(s): %s",
+                    ", ".join(fill.sets_unmatched))
     return fill
+
+
+def keep_newer_stored(db, crawl: Crawl, repriced: dict[str, float]) -> set[str]:
+    """For cards TCGCSV didn't price this run, keep the catalog's earlier TCGCSV
+    price when it is newer than upstream's, and record no point for today.
+
+    Without this, one night of TCGCSV being unreachable would record upstream's
+    frozen prices for the whole catalog: a one-day spike in every chart, and
+    watchlist alerts for moves that never happened. Comparing dates (rather than
+    always keeping the stored block) lets upstream take over if it thaws.
+    Returns the ids kept."""
+    kept: set[str] = set()
+    by_id = {c["id"]: c for c in crawl.cards
+             if c["id"] in crawl.prices and c["id"] not in repriced}
+    ids = list(by_id)
+    for i in range(0, len(ids), _DEDUPE_CHUNK):
+        for card_id, row in card_catalog.get_cards(db, ids[i:i + _DEDUPE_CHUNK]).items():
+            stored = card_catalog.mirror_block(row)
+            card = by_id[card_id]
+            upstream_date = (card.get("tcgplayer") or {}).get("updatedAt") or ""
+            if stored and (stored.get("updatedAt") or "") > upstream_date:
+                card["tcgplayer"] = copy.deepcopy(stored)
+                del crawl.prices[card_id]
+                kept.add(card_id)
+    return kept
 
 
 _IMAGE_TIMEOUT = (5, 15)
@@ -918,10 +959,8 @@ def recover_dropped(db, crawl: Crawl) -> DroppedFill:
     deletion — exactly a dropped page's card. Each is matched to the independent
     TCGCSV mirror by set + number and snapshotted, so a page pokemontcg.io
     couldn't serve still gets a same-day point instead of a hole in the series.
-    The TCGCSV matching is the same code the regular fill uses: the recovered
-    cards are presented as a mini-crawl whose every card is an unpriced
-    candidate (we couldn't fetch their real price this run, so a fresh TCGCSV
-    price is the one to record).
+    The TCGCSV matching is the same code the regular passes use: the recovered
+    cards are presented as a mini-crawl.
 
     The caller gates this on a synced catalog and a full (non --max-pages) run —
     without those, "not crawled this run" doesn't mean "dropped", and a brand-new
@@ -956,6 +995,12 @@ def recover_dropped(db, crawl: Crawl) -> DroppedFill:
             if not data or not data.get("id") or not data.get("name"):
                 continue
             mini.cards.append(data)
+            stored_price = extract_price(data)
+            if stored_price is not None and card_catalog.mirror_block(row) is None:
+                # Priced by upstream until now, so it needs the reprice pass's
+                # stricter matching, exactly as if its page had been served
+                mini.prices[data["id"]] = stored_price
+                continue
             card_set = data.get("set") or {}
             mini.unpriced.append({
                 "id": data["id"],
@@ -967,10 +1012,8 @@ def recover_dropped(db, crawl: Crawl) -> DroppedFill:
             })
 
     tfill = tcgcsv_fill(mini)
-    fill.prices = tfill.prices
+    fill.prices = tfill.prices | tcgcsv_reprice(mini).prices
     fill.cards = mini.cards
-    fill.sets_matched = tfill.sets_matched
-    fill.sets_unmatched = tfill.sets_unmatched
     return fill
 
 
@@ -1064,6 +1107,21 @@ def main() -> int:
 
     db = SessionLocal()
     try:
+        # Repricing runs before anything is recorded, so upstream's outdated
+        # figures never reach the history, even if the run dies partway.
+        rfill = RepriceFill()
+        carried: set[str] = set()
+        if not args.no_tcgcsv:
+            log.info("---- TCGCSV reprice: %s cards ----", f"{len(crawl.prices):,}")
+            try:
+                rfill = tcgcsv_reprice(crawl)
+            except Exception as exc:  # best-effort — the rest of the run still counts
+                log.warning("tcgcsv reprice failed: %s", exc)
+            try:
+                carried = keep_newer_stored(db, crawl, rfill.prices)
+            except Exception as exc:
+                db.rollback()
+                log.warning("stored-price check failed: %s", exc)
         recorded = _record_chunked(db, crawl.prices)
 
         # TCGCSV fill runs BEFORE the catalog upsert (so injected prices land
@@ -1082,19 +1140,6 @@ def main() -> int:
                             "through to the eBay pass", exc)
             recorded += _record_chunked(db, tfill.prices)
 
-        # Cross-check the upstream prices against TCGplayer's own mirror; a
-        # wild divergence (wrong product mapped upstream, junk figure) is
-        # corrected before the variant rows and catalog upsert read the dicts.
-        sanity = SanityFill()
-        if not args.no_tcgcsv:
-            try:
-                sanity = price_sanity_check(crawl)
-            except Exception as exc:  # best-effort like the fill
-                log.warning("price sanity check failed: %s — upstream prices "
-                            "kept as-is", exc)
-            # same-day re-record refreshes the corrected cards' rows in place
-            recorded += _record_chunked(db, sanity.replaced)
-
         # Swap dead image URLs for TCGplayer scans BEFORE the catalog upsert,
         # so the fixed blocks land in the rows the app serves. Gated with the
         # other TCGCSV passes: substitutes come from the same mirror.
@@ -1107,10 +1152,12 @@ def main() -> int:
 
         # Per-variant history for multi-variant cards (their headline row only
         # covers the preferred variant). After the TCGCSV fill, so injected
-        # variant blocks get their series too.
+        # variant blocks get their series too. Carried-over blocks are an earlier
+        # day's prices, so they get no point today.
         variant_rows = 0
-        for i in range(0, len(crawl.cards), _DEDUPE_CHUNK):
-            variant_rows += record_variant_snapshots(db, crawl.cards[i:i + _DEDUPE_CHUNK])
+        fresh = [c for c in crawl.cards if c["id"] not in carried]
+        for i in range(0, len(fresh), _DEDUPE_CHUNK):
+            variant_rows += record_variant_snapshots(db, fresh[i:i + _DEDUPE_CHUNK])
 
         # Mirror the crawled cards into the local catalog the app browses from.
         # Best-effort: a catalog failure never costs the day's snapshots. The
@@ -1253,9 +1300,11 @@ def main() -> int:
         log.info("  tcgcsv fill       %s cards priced  (%d sets matched, "
                  "%d unmatched)", f"{len(tfill.prices):,}",
                  tfill.sets_matched, len(tfill.sets_unmatched))
-        log.info("  sanity check      %d upstream price(s) overridden from "
-                 "TCGplayer  (%d sets compared)",
-                 len(sanity.replaced), sanity.sets_checked)
+        log.info("  tcgcsv reprice    %s cards priced  (%d sets matched, %d "
+                 "unmatched; %s left on pokemontcg.io, %s carried over)",
+                 f"{len(rfill.prices):,}", rfill.sets_matched,
+                 len(rfill.sets_unmatched),
+                 f"{len(crawl.prices) - len(rfill.prices):,}", f"{len(carried):,}")
         log.info("  image check       %s URL(s) checked, %d swapped to the "
                  "TCGplayer scan, %d without an image anywhere, %d check "
                  "errors", f"{ifill.checked:,}", len(ifill.substituted),

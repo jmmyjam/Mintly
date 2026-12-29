@@ -183,10 +183,10 @@ def _fallback_prices(db: Session, card_ids: list[str]) -> tuple[dict[str, float]
 
 
 def fetch_prices(card_ids: list[str], db: Session | None = None) -> tuple[dict[str, float], dict[str, str]]:
-    """Current price + image for each card. The freshest source wins: the live
-    pokemontcg.io TCGplayer figure, then — for cards it returns unpriced — the
-    TCGCSV/eBay fallbacks the daily job records (see `_fallback_prices`), so the
-    portfolio tracks value from every source the browsing pages already show."""
+    """Current price + image for each card, from the same sources the browsing
+    pages show: the TCGplayer price the daily job took from TCGCSV, then the
+    live pokemontcg.io figure for cards TCGCSV couldn't match, then whatever
+    `_fallback_prices` has."""
     now = time.time()
     prices: dict[str, float] = {}
     images: dict[str, str] = {}
@@ -207,10 +207,25 @@ def fetch_prices(card_ids: list[str], db: Session | None = None) -> tuple[dict[s
     resolved_images: dict[str, str] = {}
     reached: set[str] = set()  # cards upstream gave a definitive answer for
 
-    # 1) Live upstream — the freshest TCGplayer market price, one call per 100.
-    #    Synthetic variety ids (a [Staff] stamp etc.) aren't upstream cards, so
-    #    skip them here — the catalog/snapshot fallback in step 2 prices them.
-    upstream_ids = [cid for cid in missing if not tcgcsv.is_variety_id(cid)]
+    # 1) The daily job's TCGCSV price. It outranks the live call because callers
+    #    snapshot what this returns, and pokemontcg.io can serve months-old
+    #    prices (frozen since Oct 15, 2026) that would overwrite today's point.
+    if db is not None:
+        for card_id, row in card_catalog.get_cards(db, missing).items():
+            block = card_catalog.mirror_block(row)
+            price = extract_price({"tcgplayer": block}) if block else None
+            if price is None:
+                continue
+            resolved[card_id] = price
+            image = (row.data.get("images") or {}).get("small")
+            if image:
+                resolved_images[card_id] = image
+
+    # 2) Live upstream for the rest, one call per 100. Synthetic variety ids (a
+    #    [Staff] stamp etc.) aren't upstream cards, so skip them here — the
+    #    catalog/snapshot fallback in step 3 prices them.
+    upstream_ids = [cid for cid in missing
+                    if cid not in resolved and not tcgcsv.is_variety_id(cid)]
     for i in range(0, len(upstream_ids), 100):
         chunk = upstream_ids[i:i + 100]
         q = " OR ".join(f'id:"{card_id}"' for card_id in chunk)
@@ -236,9 +251,8 @@ def fetch_prices(card_ids: list[str], db: Session | None = None) -> tuple[dict[s
             if image:
                 resolved_images[card_id] = image
 
-    # 2) Fill the cards upstream couldn't price from the catalog (TCGCSV) then
-    #    the latest snapshot (eBay median). Upstream stays the source of truth
-    #    where it has a price — this only reaches the newest sets it lags on.
+    # 3) Cards neither could price: the catalog's stored price, then the latest
+    #    snapshot (eBay median).
     if db is not None:
         gap = [cid for cid in missing if cid not in resolved]
         if gap:
@@ -446,11 +460,14 @@ def add_card(body: AddCardRequest, current_user=Depends(get_current_user), db: S
         card_data = response.json().get("data", {})
     card_name = card_data.get("name", "Unknown")
 
-    # Current market price: live upstream first, then the TCGCSV/eBay fallbacks
-    # for the newest sets upstream returns unpriced. Seed the price cache with
-    # the resolved value (not the bare upstream one) so the next /portfolio load
-    # doesn't read back a cached None and hide the fallback price.
-    market_price = extract_price(card_data)
+    # Same source order as fetch_prices: this becomes the purchase price when
+    # the user leaves it blank. Seed the price cache with the resolved value
+    # (not the bare upstream one) so the next /portfolio load doesn't read back
+    # a cached None and hide the fallback price.
+    block = card_catalog.mirror_block(card_catalog.get_card(db, body.card_id))
+    market_price = extract_price({"tcgplayer": block}) if block else None
+    if market_price is None:
+        market_price = extract_price(card_data)
     if market_price is None:
         market_price = _fallback_prices(db, [body.card_id])[0].get(body.card_id)
     _price_cache[body.card_id] = (time.time(), market_price, card_data.get("images", {}).get("small"))
@@ -507,8 +524,7 @@ def add_card_batch(body: AddBatchRequest, current_user=Depends(get_current_user)
     target = _resolve_target(db, current_user, body.portfolio_id)
     rows = card_catalog.get_cards(db, [item.card_id for item in body.items])
 
-    # Resolve market price for the auto-priced items in one freshest-first pass
-    # (live upstream OR-query in chunks of 100, then TCGCSV/eBay fallbacks).
+    # Resolve market price for the auto-priced items in one fetch_prices pass.
     # Graded items are excluded — a slab can't take the raw market price.
     need_price = [item.card_id for item in body.items
                   if item.purchase_price is None and not _is_graded(item.grading)]

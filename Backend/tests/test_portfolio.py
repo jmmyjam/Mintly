@@ -325,7 +325,7 @@ class TestConditionGrade:
 
 class TestPriceFallbackSources:
     """The portfolio must track a card's value from every price source — the
-    live pokemontcg.io TCGplayer figure, then TCGCSV, then eBay — so newest-set
+    daily job's TCGCSV price, then the live pokemontcg.io figure, then eBay — so newest-set
     cards (e.g. Ascended Heroes) that upstream returns unpriced still show a
     price once the daily job has seeded one."""
 
@@ -351,13 +351,33 @@ class TestPriceFallbackSources:
         assert row["current_price"] == 30.0
 
     def test_live_upstream_price_wins_over_catalog(self, client, auth_headers, upstream):
-        # When upstream has a price it stays the source of truth (freshest)
+        # A stored price that came from upstream itself is just an older copy
         upstream.add(make_card("base1-4", price=500.0))
         seed_catalog_card(make_card("base1-4", price=999.0))
         add(client, auth_headers, purchase_price=400.0)
 
         [row] = client.get("/portfolio", headers=auth_headers).json()
         assert row["current_price"] == 500.0
+
+    def test_daily_job_price_wins_over_live_upstream(self, client, auth_headers, upstream):
+        # Upstream's prices froze on Oct 15 2026. Loading the portfolio snapshots
+        # what it shows, so preferring the live figure would also overwrite the
+        # daily job's correct point for today.
+        card = make_card("base1-4", price=250.0)
+        card["tcgplayer"]["priceSource"] = "tcgcsv"
+        seed_catalog_card(card)
+        upstream.add(make_card("base1-4", "Charizard", price=900.0))
+
+        client.post("/portfolio/add", headers=auth_headers, json={"card_id": "base1-4"})
+        from app.routers import portfolio as portfolio_module
+        portfolio_module._price_cache.clear()
+        lot = client.get("/portfolio", headers=auth_headers).json()[0]
+
+        assert lot["purchase_price"] == 250.0  # auto-filled on add
+        assert lot["current_price"] == 250.0
+        assert lot["image_url"]
+        history = client.get("/cards/base1-4/history").json()
+        assert [p["price"] for p in history["points"]] == [250.0]
 
     def test_add_without_price_uses_catalog_fallback(self, client, auth_headers, upstream):
         upstream.add(make_card("me5-3", price=None))

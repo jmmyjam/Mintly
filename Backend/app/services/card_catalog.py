@@ -48,8 +48,8 @@ def upsert_cards(db: Session, cards: list[dict], commit: bool = True,
     block from the two ways an upstream refetch can degrade it: a price-less
     response wiping a TCGCSV-filled block (upstream lags months behind on new
     sets), and upstream's own figure overwriting a block the daily job sourced
-    from TCGCSV (`tcgplayer.priceSource == "tcgcsv"` — set when the job judged
-    upstream's price wrong, e.g. mapped to a [Staff] promo product). The daily
+    from TCGCSV (`tcgplayer.priceSource == "tcgcsv"`, which is most of the
+    catalog — upstream's figures can be months old). The daily
     crawl passes False: it re-arbitrates every card's price source with fresh
     data in hand, and its verdict must land verbatim — including clearing a
     stored block for a card no source prices any more, which would otherwise
@@ -123,6 +123,16 @@ def card_payload(row: CatalogCard) -> dict:
     # Shallow copy: annotate_price_changes mutates the dict (priceChange), and
     # that must never bleed into the stored JSON
     return dict(row.data)
+
+
+def mirror_block(row: CatalogCard | None) -> dict | None:
+    """The row's `tcgplayer` block if the daily job priced it from TCGCSV, else
+    None. Request paths must prefer it to a live pokemontcg.io price, which can
+    be months old and would overwrite the day's snapshot with a wrong figure."""
+    block = ((row.data if row is not None else None) or {}).get("tcgplayer") or {}
+    if block.get("priceSource") == "tcgcsv" and block.get("prices"):
+        return block
+    return None
 
 
 def price_is_stale(row: CatalogCard) -> bool:

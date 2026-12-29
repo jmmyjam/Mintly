@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Mintly — Pokemon TCG portfolio tracker. FastAPI + PostgreSQL backend, React 19 + TypeScript + Vite frontend. External data from the Pokemon TCG API (pokemontcg.io); prices via TCGPlayer fields in its responses. Production runs at **https://mintlytcg.com** — Docker Compose on the home server `pikachuserver` behind a Cloudflare Tunnel (see HANDOFF "Production deployment"); this Mac is the dev machine.
+Mintly — Pokemon TCG portfolio tracker. FastAPI + PostgreSQL backend, React 19 + TypeScript + Vite frontend. External data from the Pokemon TCG API (pokemontcg.io); TCGplayer prices from TCGCSV (a daily mirror), with that API's own price fields as the fallback (frozen upstream since Oct 15, 2026). Production runs at **https://mintlytcg.com** — Docker Compose on the home server `pikachuserver` behind a Cloudflare Tunnel (see HANDOFF "Production deployment"); this Mac is the dev machine.
 
 Start every chat message to the user with their name, Jimmy.
 

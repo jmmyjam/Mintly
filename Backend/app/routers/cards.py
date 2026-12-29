@@ -290,7 +290,15 @@ def _upsert_results(db: Session, results: dict) -> None:
     # Proxied responses top up the catalog (so new sets appear before the next
     # crawl); called before annotation so priceChange never persists
     try:
-        card_catalog.upsert_cards(db, results.get("data", []))
+        cards = results.get("data", [])
+        card_catalog.upsert_cards(db, cards)
+        # The caller snapshots the prices in `results` next, so a card the daily
+        # job priced must carry that price here, not upstream's older one
+        rows = card_catalog.get_cards(db, [c["id"] for c in cards if c.get("id")])
+        for card in cards:
+            block = card_catalog.mirror_block(rows.get(card.get("id")))
+            if block:
+                card["tcgplayer"] = dict(block)
     except Exception:
         db.rollback()
         logger.warning("catalog upsert failed", exc_info=True)

@@ -1,11 +1,11 @@
-"""TCGplayer prices via TCGCSV (tcgcsv.com) for cards pokemontcg.io can't price.
+"""TCGplayer prices via TCGCSV (tcgcsv.com), the app's main price source.
 
-pokemontcg.io lags on brand-new sets — their cards arrive with an empty
-`tcgplayer.prices` block. TCGCSV is a free nightly mirror of TCGplayer's own
-catalog + price files (refreshed daily at 20:00 UTC) that already carries real,
-variant-separated prices for those sets. The daily snapshot job uses it to fill
-exactly that gap; eBay sold listings stay as the last resort for whatever this
-can't match.
+TCGCSV is a free nightly mirror of TCGplayer's own catalog + price files
+(refreshed daily at 20:00 UTC). pokemontcg.io relays the same TCGplayer figures
+but can't be relied on for them: it leaves brand-new sets unpriced, and on Oct
+15, 2026 it stopped refreshing prices altogether while still serving the old
+ones. So the daily snapshot job prices every card it can match here;
+pokemontcg.io's figure is the fallback, and eBay sold listings the last resort.
 
 Joining is by set + card number: a pokemontcg.io set name is matched to a
 TCGplayer "group" (their names carry a `"ME05: "`-style code prefix ours don't),
@@ -89,6 +89,24 @@ _GROUP_OVERRIDES: dict[str, int] = {
     "tk1b": 1543,    # group ("EX Trainer Kit 1: Latias & Latios") with
     "tk2a": 1542,    # colliding numbers — the card-name match in pick_product
     "tk2b": 1542,    # tells the half-decks apart ("EX Trainer Kit 2: Plusle & Minun")
+    # The EX era: TCGplayer writes "EX Deoxys", with no separator for
+    # _CODE_PREFIX_RE to strip (a bare "EX " can't be: the Trainer Kits have it)
+    "ex1": 1393,     # Ruby & Sapphire
+    "ex2": 1392,     # Sandstorm
+    "ex3": 1376,     # Dragon
+    "ex4": 1377,     # Team Magma vs Team Aqua
+    "ex5": 1416,     # Hidden Legends
+    "ex6": 1419,     # FireRed & LeafGreen
+    "ex7": 1428,     # Team Rocket Returns
+    "ex8": 1404,     # Deoxys
+    "ex9": 1410,     # Emerald
+    "ex10": 1398,    # Unseen Forces
+    "ex11": 1429,    # Delta Species
+    "ex12": 1378,    # Legend Maker
+    "ex13": 1379,    # Holon Phantoms
+    "ex14": 1395,    # Crystal Guardians
+    "ex15": 1411,    # Dragon Frontiers
+    "ex16": 1383,    # Power Keepers
 }
 # Still unmatched: "Pokémon Futsal Collection" — TCGplayer has no group for it
 # at all; those cards keep the eBay fallback.
@@ -334,6 +352,16 @@ def pick_product(candidates: list[dict] | None, card_name: str | None = None,
     """The prices block of pick_candidate's choice, or None."""
     chosen = pick_candidate(candidates, card_name, require_name)
     return chosen["prices"] if chosen else None
+
+
+# Copies handed out at events. "[Professor Oak]"-style brackets are not here:
+# those name the card's regular printing.
+_PRIZE_STAMP_RE = re.compile(
+    r"\[(staff|winner|participation|\d+(st|nd|rd|th) place)\]", re.IGNORECASE)
+
+
+def is_prize_stamped(candidate: dict) -> bool:
+    return bool(_PRIZE_STAMP_RE.search(candidate.get("name") or ""))
 
 
 def _lowest_price(candidate: dict) -> float:

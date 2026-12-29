@@ -2,7 +2,7 @@ export default function Privacy() {
   return (
     <div className="page legal-page">
       <h1>Privacy Policy</h1>
-      <p className="legal-updated">Last updated: December 26, 2026</p>
+      <p className="legal-updated">Last updated: December 28, 2026</p>
 
       <h2>1. What we collect</h2>
       <p>
@@ -81,10 +81,11 @@ export default function Privacy() {
 
       <h2>5. Third parties</h2>
       <p>
-        Card searches and price lookups are served through the Pokémon TCG API.
-        For cards it cannot price, Mintly fetches TCGplayer price data from
-        TCGCSV, a public daily mirror, and may also query recent sold listings
-        on eBay to estimate a value. Graded cards have no raw market price, so
+        Card searches are served through the Pokémon TCG API. Prices are
+        TCGplayer data from TCGCSV, a public daily mirror, or from the Pokémon
+        TCG API for cards TCGCSV does not cover. For cards neither can price,
+        Mintly may also query recent sold listings on eBay to estimate a value.
+        Graded cards have no raw market price, so
         for those Mintly searches eBay for recent sales of that exact grade
         (for example &quot;PSA 10&quot;), which means the card and grade combinations
         people hold are the ones looked up. These searches are not tied to any

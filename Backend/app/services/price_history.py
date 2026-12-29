@@ -24,18 +24,23 @@ Holding = tuple[str, str, str]
 GRADED_MAX_AGE_DAYS = 30
 
 
-def extract_price(card_data: dict) -> float | None:
-    # TCGPlayer's market price tracks actual sales; mid is only a listing
-    # midpoint, so it's just the fallback when market is missing
+def headline_variant(card_data: dict) -> dict | None:
+    """The price block of the finish that stands for the whole card."""
     prices = card_data.get("tcgplayer", {}).get("prices", {})
     for price_type in ("holofoil", "normal", "reverseHolofoil", "1stEditionHolofoil"):
         variant = prices.get(price_type, {})
-        price = variant.get("market")
-        if price is None:
-            price = variant.get("mid")
-        if price is not None:
-            return price
+        if variant.get("market") is not None or variant.get("mid") is not None:
+            return variant
     return None
+
+
+def extract_price(card_data: dict) -> float | None:
+    # TCGPlayer's market price tracks actual sales; mid is only a listing
+    # midpoint, so it's just the fallback when market is missing
+    variant = headline_variant(card_data)
+    if variant is None:
+        return None
+    return variant["market"] if variant.get("market") is not None else variant["mid"]
 
 
 def variant_prices(card_data: dict) -> dict[str, float]:

@@ -433,6 +433,26 @@ def test_half_crawled_set_proxies_until_complete(client, cards_upstream):
     assert len(cards_upstream.card_calls()) == 1
 
 
+def test_proxied_card_keeps_the_daily_jobs_price(client, cards_upstream):
+    # The proxy path snapshots the prices it returns; upstream's can be months
+    # old, so they must not replace the daily job's TCGCSV price for today.
+    cards_upstream.sets = [{"id": "b9", "name": "Nine", "total": 2}]
+    ours = catalog_card("b9-1", "Card 1", set_id="b9")
+    ours["tcgplayer"] = {"prices": {"holofoil": {"market": 250.0}},
+                         "priceSource": "tcgcsv"}
+    seed_catalog([ours])  # one of two cards, so the set is proxied
+    old = {"prices": {"holofoil": {"market": 900.0}}}
+    cards_upstream.card_lists["set.id:b9"] = [
+        {**catalog_card(f"b9-{i}", f"Card {i}", set_id="b9"), "tcgplayer": old}
+        for i in (1, 2)]
+
+    cards = {c["id"]: c for c in client.get("/sets/b9/cards").json()["data"]}
+    assert cards["b9-1"]["tcgplayer"]["prices"]["holofoil"]["market"] == 250.0
+    assert cards["b9-2"]["tcgplayer"]["prices"]["holofoil"]["market"] == 900.0
+    [point] = client.get("/cards/b9-1/history").json()["points"]
+    assert point["price"] == 250.0
+
+
 # ---- Stamp/mark variety cards (catalog-only, synthetic ids) ------------------
 
 def test_variety_card_served_without_a_stale_refresh(client, cards_upstream, refreshes):
