@@ -215,7 +215,7 @@ def is_synced(db: Session) -> bool:
 def last_full_sync(db: Session) -> datetime | None:
     """When the last COMPLETE crawl stamped the marker, or None if one never
     has. `is_synced` answers "can list endpoints trust the catalog"; this
-    answers "how old is that trust", which is what staleness alerting needs."""
+    answers "how old is that trust", which is what the daily job's alerting needs."""
     row = db.get(CatalogMeta, _SYNC_KEY)
     if row is None or not row.value:
         return None

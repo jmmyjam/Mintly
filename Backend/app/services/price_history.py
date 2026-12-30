@@ -78,6 +78,20 @@ def recorded_today(db: Session, card_ids) -> set[str]:
     }
 
 
+def headline_counts_by_day(db: Session, days: int) -> dict[date, int]:
+    """How many cards got a headline price on each UTC day, from `days` ago
+    through today. Days with none are absent."""
+    day = func.date(CardPriceSnapshot.snapshot_date)
+    rows = (
+        db.query(day, func.count())
+        .filter(CardPriceSnapshot.variant == "",
+                CardPriceSnapshot.snapshot_date >= _today_start() - timedelta(days=days))
+        .group_by(day)
+    )
+    # func.date gives a date on Postgres but a string on SQLite
+    return {date.fromisoformat(str(d)): n for d, n in rows}
+
+
 def record_snapshots(db: Session, prices: dict[str, float], variant: str = "") -> int:
     """Record today's price for each card, at most one row per card per variant
     per UTC day (variant "" — the default — is the headline series every

@@ -64,8 +64,8 @@ from app.services import (  # noqa: E402
     watchlist_alerts,
 )
 from app.services.price_history import (  # noqa: E402
-    extract_price, graded_recorded_today, headline_variant, record_graded_snapshot,
-    record_snapshots, record_variant_snapshots, recorded_today,
+    extract_price, graded_recorded_today, headline_counts_by_day, headline_variant,
+    record_graded_snapshot, record_snapshots, record_variant_snapshots, recorded_today,
 )
 
 load_dotenv()
@@ -94,10 +94,19 @@ _RETRY_PASS_PAUSE = 30     # cool-down before the first sweep; doubles each pass
 # clear before we give up: waits of 5/10/20/40 min ≈ a 75-minute recovery window.
 _PAGE1_RETRY_PASSES = 4
 _PAGE1_RETRY_PAUSE = 300   # cool-down before the first page-1 re-try; doubles each pass
-# A crawl can fail while the site stays perfectly healthy, so uptime
-# monitoring never sees it. Two days without a COMPLETE crawl means the
-# job itself is broken, not that upstream had a bad night.
-_STALE_DAYS = 2
+# What counts as a bad day (check_run). These look at the prices recorded, not at
+# how many pokemontcg.io pages loaded: it often drops a few, and TCGCSV
+# prices those cards anyway.
+# Normal days stay within 2% of each other (21,342 to 21,758, Oct-Dec 2026);
+# outage days recorded under 1,000.
+_MIN_DAY_SHARE = 0.9
+_BASELINE_DAYS = 14        # compare against the best of this many earlier days
+# TCGCSV normally reprices ~98% of what upstream prices, so under half means the
+# mirror is down or changed shape, not that a few sets stopped matching.
+_MIN_REPRICED_SHARE = 0.5
+# pokemontcg.io is still the only source of new cards, so a long run of partial
+# crawls matters, just not on day two. Also how often the reminder repeats.
+_CRAWL_STALE_DAYS = 7
 # Where operator alerts go. Deliberately NOT the ADMIN_EMAILS list: that
 # grants admin-UI access, which is a different question from who should be
 # told the crawl broke. Env-overridable so a fork or a second deployment
@@ -283,43 +292,54 @@ def _alert_ops(subject: str, body: str) -> None:
         log.warning("failure alert to %s failed: %s", ALERT_EMAIL, exc)
 
 
-def check_staleness(alerting: bool = True) -> int:
-    """Alert when price history has gone stale, returning its age in days.
+def check_run(db, repriced: int, upstream_priced: int) -> list[str]:
+    """Email the operator, once, if today's prices weren't properly updated or
+    pokemontcg.io has gone a week without a complete crawl. Returns the problems
+    found, as the email's subject lines.
 
-    The abort alert only fires when a run reaches the crawl; this catches the
-    failures that produce no usable run at all — a string of aborts, a stopped
-    api container, a cron that was removed. It cannot see the server being off,
-    because nothing on the box runs then (observed Aug 27 - Sep 3 2026, 8 days):
-    only external uptime monitoring covers that case."""
-    db = SessionLocal()
-    try:
-        last = card_catalog.last_full_sync(db)
-    except Exception as exc:  # never block the crawl on a bookkeeping read
-        log.warning("staleness check skipped: %s", exc)
-        return 0
-    finally:
-        db.close()
+    It can't see the server being off or the cron being gone, because then
+    nothing runs (observed Aug 27 - Sep 3 2026, 8 days): only external uptime
+    monitoring covers a server that is down."""
+    problems: list[tuple[str, str]] = []
 
-    if last is None:
-        return 0  # never completed a crawl (fresh DB) — nothing to compare against
-    age = utcnow() - last
-    if age < timedelta(days=_STALE_DAYS):
-        return 0
-    days = age.days
-    log.warning("price history is %d day(s) stale — last COMPLETE crawl %s",
-                days, last.strftime("%Y-%m-%d %H:%M"))
-    if not alerting:
-        return days
-    _alert_ops(
-        f"Mintly: price history is {days} days stale",
-        f"The last COMPLETE daily crawl finished {last:%Y-%m-%d %H:%M} UTC, "
-        f"{days} days ago.\n\n"
-        "A day without a complete crawl has no price history, and it cannot be "
-        "backfilled later: prices are point-in-time.\n\n"
-        "Check ~/logs/mintly-snapshot.log, that the 20:00 UTC cron is still "
-        "installed, and that the api container is up.",
-    )
-    return days
+    if repriced < upstream_priced * _MIN_REPRICED_SHARE:
+        problems.append((
+            "TCGCSV prices are missing",
+            f"TCGCSV, the main price source, priced only {repriced:,} of "
+            f"{upstream_priced:,} cards. The rest keep their last known price "
+            "on the site, and most get no history point for today.\n\n"
+            "Check whether https://tcgcsv.com is up. If it is, its data may "
+            "have changed shape."))
+
+    counts = headline_counts_by_day(db, _BASELINE_DAYS)
+    today = counts.pop(utcnow().date(), 0)
+    usual = max(counts.values(), default=0)
+    if today < usual * _MIN_DAY_SHARE:
+        problems.append((
+            f"only {today:,} prices recorded today",
+            f"Today recorded {today:,} card prices. The best of the last "
+            f"{_BASELINE_DAYS} days was {usual:,}.\n\n"
+            "Running the job again before midnight UTC fills in whatever it can "
+            "price. After that the gap is permanent."))
+
+    last = card_catalog.last_full_sync(db)
+    # Calendar days, not elapsed time: runs finish a few minutes apart, so
+    # elapsed days can skip the exact multiple the reminder fires on.
+    days = (utcnow().date() - last.date()).days if last else 0
+    if days and days % _CRAWL_STALE_DAYS == 0:
+        problems.append((
+            f"no complete card list for {days} days",
+            "pokemontcg.io last served its whole card list on "
+            f"{last:%Y-%m-%d}. New cards may be missing from Mintly until it "
+            "does again. This alone does not affect prices."))
+
+    if problems:
+        for subject, _ in problems:
+            log.warning("problem: %s", subject)
+        _alert_ops(f"Mintly: {problems[0][0]}",
+                   "\n\n".join(body for _, body in problems)
+                   + "\n\nLog: ~/logs/mintly-snapshot.log")
+    return [subject for subject, _ in problems]
 
 
 def fetch_all_prices(max_pages: int = 0) -> Crawl:
@@ -1060,7 +1080,22 @@ def main() -> int:
                              "no other fills. Its work list comes from what users "
                              "hold, not from upstream, so it needs none of them")
     args = parser.parse_args()
+    try:
+        return _run(args)
+    except Exception as exc:
+        log.exception("run crashed")
+        if not (args.max_pages or args.graded_only):
+            _alert_ops(
+                "Mintly: daily price job crashed",
+                f"The daily price job stopped partway with {type(exc).__name__}, "
+                "so some of today's prices may be missing.\n\n"
+                "Running it again before midnight UTC picks up what it missed. "
+                "The full error is in ~/logs/mintly-snapshot.log.",
+            )
+        return 1
 
+
+def _run(args: argparse.Namespace) -> int:
     started = time.time()
 
     # The graded pass depends on the portfolio table and the catalog, never on
@@ -1102,7 +1137,6 @@ def main() -> int:
                 "cannot be backfilled. The next run is tomorrow at 20:00 UTC.\n\n"
                 "Check ~/logs/mintly-snapshot.log for the failing pages.",
             )
-        check_staleness(alerting)  # escalates when this isn't the first failed day
         return 1
 
     db = SessionLocal()
@@ -1281,6 +1315,16 @@ def main() -> int:
             for c in archived_months:
                 log.info("  backed up %s: %s rows -> %s",
                          c["month"], f"{c['rows_archived']:,}", c["path"])
+
+        # Last, so it judges everything the run managed to record. A run that
+        # skipped TCGCSV on purpose is short on prices by design.
+        problems: list[str] = []
+        if alerting and not args.no_tcgcsv:
+            try:
+                problems = check_run(db, len(rfill.prices),
+                                     len(crawl.prices) + len(carried))
+            except Exception as exc:  # the prices are already saved
+                log.warning("run check failed: %s", exc)
     finally:
         db.close()
 
@@ -1337,11 +1381,9 @@ def main() -> int:
                  f"{len(dfill.prices):,}", f"{dfill.candidates:,}")
         log.warning("  dropped pages     %s — the rest get caught next run",
                     ", ".join(map(str, crawl.dropped)))
+    if problems:
+        log.warning("  problems          %s", "; ".join(problems))
     log.info(bar)
-    # After the run, not before: a complete crawl has just stamped the marker,
-    # so this only speaks up when today failed to fix a history that is already
-    # behind — an incomplete run, or a run that never stamped at all.
-    check_staleness(alerting)
     return 0
 
 

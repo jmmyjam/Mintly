@@ -205,13 +205,47 @@ def test_a_max_pages_smoke_run_never_pages_anyone(run_main, sent):
     assert sent == []
 
 
-def test_a_run_that_recovers_a_stale_history_stays_quiet(run_main, sent):
-    # The staleness check runs AFTER the crawl, so a successful run that just
-    # closed a four-day gap reports nothing — it fixed what it would complain
-    # about. Only a gap today's run failed to close is worth an email.
-    _stamp_sync(days_ago=4)
+def test_a_complete_run_after_a_gap_stays_quiet(run_main, sent, full_mirror):
+    # The check runs after the crawl has stamped the marker, so a run that just
+    # closed the gap doesn't complain about it.
+    _stamp_sync(days_ago=7)
     assert run_main() == 0
     assert sent == []
+
+
+def test_dropped_pages_alone_never_email(run_main, sent, full_mirror):
+    # The Dec 29 2026 false alarm: pages dropped two days running, while TCGCSV
+    # priced those cards anyway and the day's history was whole.
+    assert run_main() == 0
+    _age_snapshots(days=1)
+    _stamp_sync(days_ago=2)
+    assert run_main(fail_first={3: 99}) == 0
+    assert sent == []
+
+
+def test_a_tcgcsv_outage_emails_once(run_main, sent):
+    # run_main resolves no set, i.e. the mirror is unreachable
+    assert run_main() == 0
+    assert [s for _, s, _ in sent] == ["Mintly: TCGCSV prices are missing"]
+
+
+def test_skipping_tcgcsv_on_purpose_is_not_an_outage(run_main, sent):
+    _seed_day(days_ago=1, cards=100)
+    assert run_main(["--no-tcgcsv"]) == 0
+    assert sent == []
+
+
+@pytest.mark.parametrize("extra_args, emails", [
+    ([], ["Mintly: daily price job crashed"]),
+    (["--max-pages", "1"], []),
+])
+def test_a_crash_is_reported(run_main, sent, monkeypatch, extra_args, emails):
+    def boom(*a, **k):
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(snapshot_all, "record_snapshots", boom)
+    assert run_main(extra_args) == 1
+    assert [s for _, s, _ in sent] == emails
 
 
 def test_a_run_that_fetches_nothing_alerts_the_admins(run_main, sent):
@@ -1077,25 +1111,82 @@ def _stamp_sync(days_ago: float) -> None:
     db.close()
 
 
-def test_staleness_alert_fires_when_the_last_complete_crawl_is_old(sent):
-    _stamp_sync(days_ago=4)
-    assert snapshot_all.check_staleness() == 4
+def _seed_day(days_ago: int, cards: int) -> None:
+    db = TestingSessionLocal()
+    when = utcnow() - timedelta(days=days_ago)
+    db.add_all(CardPriceSnapshot(card_id=f"seed-{i}", price=1.0, snapshot_date=when)
+               for i in range(cards))
+    db.commit()
+    db.close()
+
+
+def _age_snapshots(days: int) -> None:
+    db = TestingSessionLocal()
+    for row in db.query(CardPriceSnapshot):
+        row.snapshot_date -= timedelta(days=days)
+    db.commit()
+    db.close()
+
+
+@pytest.fixture
+def full_mirror(monkeypatch):
+    """TCGCSV prices every card three_pages() serves."""
+    monkeypatch.setattr(snapshot_all.tcgcsv, "group_id_for_set",
+                        lambda name, set_id=None: 1)
+    monkeypatch.setattr(snapshot_all.tcgcsv, "candidates_for_group", lambda gid: {"1": []})
+    monkeypatch.setattr(
+        snapshot_all.tcgcsv, "pick_candidate",
+        lambda candidates, name, require_name=False: {
+            "name": name, "prices": {"holofoil": {"market": 5.0}},
+            "image": None, "productId": 1})
+
+
+def _check(repriced: int = 98, upstream_priced: int = 100) -> list[str]:
+    db = TestingSessionLocal()
+    try:
+        return snapshot_all.check_run(db, repriced, upstream_priced)
+    finally:
+        db.close()
+
+
+def test_a_short_day_is_reported(sent):
+    _seed_day(days_ago=3, cards=100)
+    _seed_day(days_ago=1, cards=20)  # yesterday was short too: not the yardstick
+    _seed_day(days_ago=0, cards=89)
+    assert _check() == ["only 89 prices recorded today"]
     to, subject, body = sent[0]
     assert to == "ops@example.com"
-    assert "4 days stale" in subject
-    assert "cannot be backfilled" in body
+    assert subject == "Mintly: only 89 prices recorded today"
+    assert "was 100" in body
 
 
-def test_staleness_stays_quiet_while_the_marker_is_fresh(sent):
-    _stamp_sync(days_ago=1)
-    assert snapshot_all.check_staleness() == 0
+def test_a_normal_day_is_quiet(sent):
+    _seed_day(days_ago=1, cards=100)
+    _seed_day(days_ago=0, cards=90)
+    assert _check() == []
     assert sent == []
 
 
-def test_staleness_stays_quiet_on_a_db_that_never_completed_a_crawl(sent):
-    # a fresh install has no marker to be stale — don't alert on day one
-    assert snapshot_all.check_staleness() == 0
+def test_a_fresh_db_is_quiet(sent):
+    # no earlier days to compare with and no crawl marker to be old
+    assert _check() == []
     assert sent == []
+
+
+def test_several_problems_share_one_email(sent):
+    _seed_day(days_ago=1, cards=100)
+    assert _check(repriced=0) == ["TCGCSV prices are missing",
+                                  "only 0 prices recorded today"]
+    assert len(sent) == 1
+    assert "best of the last" in sent[0][2]
+
+
+@pytest.mark.parametrize("days_ago, reported", [
+    (2, False), (6, False), (7, True), (8, False), (14, True)])
+def test_partial_crawls_are_reported_weekly(sent, days_ago, reported):
+    _stamp_sync(days_ago=days_ago)
+    assert bool(_check()) is reported
+    assert len(sent) == reported
 
 
 def test_alert_goes_to_the_project_mailbox(sent, monkeypatch):
